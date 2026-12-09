@@ -151,6 +151,14 @@ class CutleryArrangementEnvCfg(SingleArmFrankaTaskEnvCfg):
         "knife": {"name": "knife", "color": "orange object"},
     }
     reference_weights: dict[str, float] = {"name": 0.99, "color": 0.01}
+
+    # --- Domain-randomization ranges used by __post_init__ (overridable by subclasses) ---
+    object_pose_ranges: dict[str, dict[str, tuple[float, float]]] = {
+        "knife": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},
+        "fork": {"x": (0.02, 0.05), "y": (0.02, 0.05), "z": (0.0, 0.0)},
+    }
+    light_intensity_range: tuple[float, float] = (4500.0, 5500.0)
+    light_color_temperature_range: tuple[float, float] = (5300.0, 5900.0)
     task_description_template: str = "place the {fork} on the left and the {knife} on the right of the plate."
 
     def __post_init__(self) -> None:
@@ -190,30 +198,16 @@ class CutleryArrangementEnvCfg(SingleArmFrankaTaskEnvCfg):
         domain_randomization(
             self,
             random_options=[
-                randomize_object_uniform(
-                    "knife",
-                    pose_range={
-                        "x": (-0.05, 0.05),
-                        "y": (-0.05, 0.05),
-                        "z": (0.0, 0.0),
-                    },
-                ),
-                randomize_object_uniform(
-                    "fork",
-                    pose_range={
-                        "x": (0.02, 0.05),
-                        "y": (0.02, 0.05),
-                        "z": (0.0, 0.0),
-                    },
-                ),
+                randomize_object_uniform("knife", pose_range=self.object_pose_ranges["knife"]),
+                randomize_object_uniform("fork", pose_range=self.object_pose_ranges["fork"]),
                 # The scene's RectLight, the light the evaluation files randomize. Choose the ranges your data
                 # should cover; the evaluation files use intensity 2500-8000 and 3000-6500 K.
                 randomize_light_conditions(
                     "rect_light",
-                    intensity_range=(4500.0, 5500.0),
+                    intensity_range=self.light_intensity_range,
                     color_variation=0.0,
                     textures=[],
-                    color_temperature_range=(5300.0, 5900.0),
+                    color_temperature_range=self.light_color_temperature_range,
                 ),
                 choose_object_reference_forms(self.reference_weights),
             ],

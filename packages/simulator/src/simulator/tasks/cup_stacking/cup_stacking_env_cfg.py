@@ -111,6 +111,16 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
     reference_weights: dict[str, float] = {"name": 0.99, "color": 0.01}
     task_description_template: str = "pick up the {blue_cup} and place it on the {pink_cup}."
 
+    # --- Domain-randomization ranges used by __post_init__ (overridable by subclasses) ---
+    # Object start-pose jitter, metres, relative to each cup's init_state.pos.
+    object_pose_ranges: dict[str, dict[str, tuple[float, float]]] = {
+        "blue_cup": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},
+        "pink_cup": {"x": (0.02, 0.05), "y": (0.02, 0.05), "z": (0.0, 0.0)},
+    }
+    object_min_distance: float = 0.11
+    light_intensity_range: tuple[float, float] = (4500.0, 5500.0)
+    light_color_temperature_range: tuple[float, float] = (5300.0, 5900.0)
+
     def __post_init__(self) -> None:
         super().__post_init__()
         self.episode_length_s = 20  # graded episode length for this task
@@ -155,28 +165,17 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
             random_options=[
                 # Resample when the cups land closer than 11 cm (they would overlap).
                 randomize_objects_apart(
-                    pose_ranges={
-                        "blue_cup": {
-                            "x": (-0.05, 0.05),
-                            "y": (-0.05, 0.05),
-                            "z": (0.0, 0.0),
-                        },
-                        "pink_cup": {
-                            "x": (0.02, 0.05),
-                            "y": (0.02, 0.05),
-                            "z": (0.0, 0.0),
-                        },
-                    },
-                    min_distance=0.11,
+                    pose_ranges=self.object_pose_ranges,
+                    min_distance=self.object_min_distance,
                 ),
                 # The scene's RectLight, the light the evaluation files randomize. Choose the ranges your data
                 # should cover; the evaluation files use intensity 2500-8000 and 3000-6500 K.
                 randomize_light_conditions(
                     "rect_light",
-                    intensity_range=(4500.0, 5500.0),
+                    intensity_range=self.light_intensity_range,
                     color_variation=0.0,
                     textures=[],
-                    color_temperature_range=(5300.0, 5900.0),
+                    color_temperature_range=self.light_color_temperature_range,
                 ),
                 choose_object_reference_forms(self.reference_weights),
             ],

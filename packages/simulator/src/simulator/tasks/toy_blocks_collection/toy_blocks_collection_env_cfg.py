@@ -178,6 +178,16 @@ class ToyBlocksCollectionEnvCfg(SingleArmFrankaTaskEnvCfg):
         "red_block": {"name": "triangle", "color": "red object"},
     }
     reference_weights: dict[str, float] = {"name": 0.99, "color": 0.01}
+
+    # --- Domain-randomization ranges used by __post_init__ (overridable by subclasses) ---
+    object_pose_ranges: dict[str, dict[str, tuple[float, float]]] = {
+        "green_block": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},
+        "blue_block": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},
+        "red_block": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},
+    }
+    object_min_distance: float = 0.08
+    light_intensity_range: tuple[float, float] = (4500.0, 5500.0)
+    light_color_temperature_range: tuple[float, float] = (5300.0, 5900.0)
     task_description_template: str = "pick up the {green_block}, the {blue_block} and the {red_block} and place them into the storage box."
 
     def __post_init__(self) -> None:
@@ -215,33 +225,17 @@ class ToyBlocksCollectionEnvCfg(SingleArmFrankaTaskEnvCfg):
             random_options=[
                 # Resample when two blocks land closer than 8 cm (they would overlap).
                 randomize_objects_apart(
-                    pose_ranges={
-                        "green_block": {
-                            "x": (-0.05, 0.05),
-                            "y": (-0.05, 0.05),
-                            "z": (0.0, 0.0),
-                        },
-                        "blue_block": {
-                            "x": (-0.05, 0.05),
-                            "y": (-0.05, 0.05),
-                            "z": (0.0, 0.0),
-                        },
-                        "red_block": {
-                            "x": (-0.05, 0.05),
-                            "y": (-0.05, 0.05),
-                            "z": (0.0, 0.0),
-                        },
-                    },
-                    min_distance=0.08,
+                    pose_ranges=self.object_pose_ranges,
+                    min_distance=self.object_min_distance,
                 ),
                 # The scene's RectLight, the light the evaluation files randomize. Choose the ranges your data
                 # should cover; the evaluation files use intensity 2500-8000 and 3000-6500 K.
                 randomize_light_conditions(
                     "rect_light",
-                    intensity_range=(4500.0, 5500.0),
+                    intensity_range=self.light_intensity_range,
                     color_variation=0.0,
                     textures=[],
-                    color_temperature_range=(5300.0, 5900.0),
+                    color_temperature_range=self.light_color_temperature_range,
                 ),
                 choose_object_reference_forms(self.reference_weights),
             ],
