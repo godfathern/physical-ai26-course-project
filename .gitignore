@@ -42,3 +42,9 @@ stores/*
 # Private external task files
 private_tasks/*
 !private_tasks/.gitkeep
+
+# Run logs of background jobs (tools/run_bg.sh) and local file backups
+logs/
+*.versions_*
+# Course handout, not ours to redistribute
+Course Project Spec.pdf
