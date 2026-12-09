@@ -149,6 +149,34 @@ parser.add_argument(
     help="Print observation and action tensor shapes around each local LeRobot inference call.",
 )
 parser.add_argument(
+    "--save_video",
+    type=str,
+    default=None,
+    help=(
+        "Directory to write one MP4 per episode from the `front` camera (env 0 only)."
+        " Diagnostic aid: lets you see what the policy actually does when it fails."
+    ),
+)
+parser.add_argument(
+    "--ablate_images",
+    type=str,
+    default="none",
+    choices=["none", "constant", "frozen"],
+    help=(
+        "Diagnostic: replace camera images so the policy cannot see the current scene."
+        " constant = one frame for the whole run; frozen = each episode's own first frame."
+    ),
+)
+parser.add_argument(
+    "--reset_joint_targets",
+    action="store_true",
+    help=(
+        "Also reset the articulation's PD targets between rounds. IsaacLab's"
+        " reset_scene_to_default defaults this to False, so a round starts pulled toward"
+        " wherever the previous one ended, making consecutive rounds dependent."
+    ),
+)
+parser.add_argument(
     "--num_envs",
     type=int,
     default=1,
@@ -171,9 +199,20 @@ import time
 import traceback
 from typing import Any
 
-import omni.ui as ui
 import omni.kit.app
-import omni.kit.viewport.utility as vp_util
+
+# The dual viewports are a human-facing convenience; the policy's observations
+# come from IsaacLab Camera sensors, not from a viewport. In headless runs the
+# UI extensions aren't loaded at all, so importing them raises ModuleNotFound.
+try:
+    import omni.ui as ui
+    import omni.kit.viewport.utility as vp_util
+
+    _HAS_UI = True
+except ModuleNotFoundError:
+    ui = None
+    vp_util = None
+    _HAS_UI = False
 
 import carb
 import gymnasium as gym
@@ -198,6 +237,9 @@ from simulator.utils.rollout_log import RolloutLogWriter, asset_pose, file_sha25
 
 def setup_dual_viewports():
     """Setup dual viewports: wrist camera view and front camera view."""
+    if not _HAS_UI:
+        print("[rollout] headless: skipping dual-viewport setup", flush=True)
+        return
     perspective_path = "/World/envs/env_0/Robot/panda_hand/wrist"
 
     # Get main viewport window
@@ -505,6 +547,32 @@ def preprocess_obs_dict(obs_dict: dict, language_instruction: str):
     return obs_dict
 
 
+_IMAGE_ABLATION_CACHE: dict = {}
+
+
+def apply_image_ablation(obs_dict: dict, camera_keys, mode: str) -> dict:
+    """Replace the camera images so the policy cannot see the current scene.
+
+    Diagnostic for one question: does this policy actually condition on vision?
+    `constant` caches the very first frame of the whole run and feeds it to every
+    step of every episode -- the objects are then almost always somewhere other
+    than where that image shows them, so a policy that reads the image to decide
+    where to reach must fail. `frozen` caches each episode's own first frame,
+    which still reveals the starting layout but removes all visual feedback
+    during the episode, separating "needs vision at all" from "needs closed-loop
+    vision". Unchanged success under `constant` means the image is being ignored.
+    """
+    if mode == "none":
+        return obs_dict
+    for key in camera_keys:
+        if key not in obs_dict:
+            continue
+        if key not in _IMAGE_ABLATION_CACHE:
+            _IMAGE_ABLATION_CACHE[key] = obs_dict[key].clone()
+        obs_dict[key] = _IMAGE_ABLATION_CACHE[key].clone()
+    return obs_dict
+
+
 def get_policy_type(policy_type_arg: str) -> str:
     if not policy_type_arg.startswith("lerobot-"):
         raise ValueError(
@@ -537,7 +605,11 @@ def open_rollout_log(env_cfg, task_id: str, env) -> RolloutLogWriter:
     """
     eval_file = _repo_relative(inspect.getsourcefile(type(env_cfg)))
     eval_sha = file_sha256(eval_file)
-    path = os.path.join("outputs", "rollout", f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
+    # The PID keeps two rollouts started in the same second from writing to the
+    # same file and interleaving each other's lines into unparseable JSON.
+    path = os.path.join(
+        "outputs", "rollout", f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl"
+    )
     header = {
         "eval_file": eval_file,
         "eval_sha256": eval_sha,
@@ -576,6 +648,13 @@ def main():
     max_episode_count = args_cli.eval_rounds
     env_cfg.recorders = None
 
+    if args_cli.reset_joint_targets:
+        reset_all = getattr(env_cfg.events, "reset_all", None)
+        if reset_all is None:
+            raise ValueError("--reset_joint_targets: this task has no 'reset_all' event term.")
+        reset_all.params = {**(reset_all.params or {}), "reset_joint_targets": True}
+        print("[rollout] reset_all: reset_joint_targets = True", flush=True)
+
     env: ManagerBasedRLEnv = gym.make(task_id, cfg=env_cfg).unwrapped
 
     # Warm up the renderer before the first reset. Headless Isaac Sim with
@@ -611,6 +690,9 @@ def main():
     language_instruction = instructions()
     policy_obs_dict = preprocess_obs_dict(obs_dict["policy"], language_instruction)
     camera_infos = get_camera_infos(env, policy_obs_dict)
+    policy_obs_dict = apply_image_ablation(
+        policy_obs_dict, camera_infos.keys(), args_cli.ablate_images
+    )
     print(
         f"[rollout] camera_infos = {camera_infos}; loading policy...",
         flush=True,
@@ -624,6 +706,17 @@ def main():
         device=args_cli.device,
         debug_policy_shapes=args_cli.debug_policy_shapes,
     )
+
+    # The success DoneTerm compares two assets' root positions; log that same
+    # offset so failures are measurable. Names come from the term's own params,
+    # so this follows whatever the task's success criterion uses.
+    offset_assets = None
+    success_term = getattr(env_cfg.terminations, "success", None)
+    if success_term is not None:
+        cfgs = [v for v in getattr(success_term, "params", {}).values() if hasattr(v, "name")]
+        if len(cfgs) == 2:
+            offset_assets = (cfgs[0].name, cfgs[1].name)
+            print(f"[rollout] logging final offset: {offset_assets[0]} - {offset_assets[1]}", flush=True)
 
     rate_limiter = RateLimiter(args_cli.step_hz)
     controller = Controller()
@@ -664,10 +757,18 @@ def main():
         with torch.inference_mode():
             round_factors = start_factors(env.scene, env_cfg, range(batch))
         language_instruction = instructions()
+        if args_cli.ablate_images == "frozen":
+            _IMAGE_ABLATION_CACHE.clear()
         policy.reset()
         controller.reset()
         done_mask = torch.zeros(num_envs, dtype=torch.bool, device=env.device)
         success_mask = torch.zeros(num_envs, dtype=torch.bool, device=env.device)
+        video_frames: list[np.ndarray] = []
+        # Last pre-step pose offset per env, so a failed episode can say HOW it
+        # failed (near miss vs. never picked up) instead of only "failed".
+        # Read before env.step(), because IsaacLab auto-resets a terminated env
+        # inside step() and the post-step pose is already the next episode's.
+        last_offset: list[dict | None] = [None] * num_envs
 
         while simulation_app.is_running():
             with torch.inference_mode():
@@ -675,9 +776,30 @@ def main():
                     controller.reset()
                     break
 
-                policy_obs_dict = preprocess_obs_dict(
-                    obs_dict["policy"], language_instruction
+                policy_obs_dict = apply_image_ablation(
+                    preprocess_obs_dict(obs_dict["policy"], language_instruction),
+                    camera_infos.keys(),
+                    args_cli.ablate_images,
                 )
+                if args_cli.save_video and not bool(done_mask[0]):
+                    frame = policy_obs_dict.get("front")
+                    if frame is not None:
+                        video_frames.append(
+                            frame[0].detach().cpu().numpy().astype(np.uint8)
+                        )
+
+                if offset_assets is not None:
+                    for e in range(batch):
+                        if not bool(done_mask[e]):
+                            a = env.scene[offset_assets[0]].data.root_pos_w[e]
+                            b = env.scene[offset_assets[1]].data.root_pos_w[e]
+                            d = (a - b).detach().cpu().numpy()
+                            last_offset[e] = {
+                                "dx": float(d[0]),
+                                "dy": float(d[1]),
+                                "dz": float(d[2]),
+                            }
+
                 actions = policy.get_action(policy_obs_dict).to(env.device)
                 obs_dict, _, reset_terminated, reset_time_outs, _ = env.step(actions)
 
@@ -693,8 +815,35 @@ def main():
         for e in range(batch):
             status = "succeeded" if success_mask[e] else "failed" if done_mask[e] else "aborted"
             instruction = language_instruction[e] if isinstance(language_instruction, list) else language_instruction
-            rollout_log.write_episode(episodes_done + e, status, round_factors[e], instruction)
+            factors = dict(round_factors[e])
+            if last_offset[e] is not None:
+                factors["final_offset"] = last_offset[e]
+            rollout_log.write_episode(episodes_done + e, status, factors, instruction)
         rollout_log.flush()
+
+        if args_cli.save_video and video_frames:
+            import imageio.v2 as imageio
+
+            os.makedirs(args_cli.save_video, exist_ok=True)
+            # H.264 so the clip plays anywhere, including Notion and browsers.
+            out = os.path.join(
+                args_cli.save_video,
+                f"ep{episodes_done:03d}_{'succeeded' if bool(success_mask[0]) else 'failed'}.mp4",
+            )
+            # One frame is appended per env.step(), i.e. at the 60 Hz control rate, so
+            # the clip must play back at 60 fps to be real time. The cameras run at
+            # update_period=1/30, so every second frame repeats the one before it;
+            # dropping the duplicates halves the file and removes the stutter that
+            # made the arm look like it was twitching.
+            deduped = [f for i, f in enumerate(video_frames)
+                       if i == 0 or not np.array_equal(f, video_frames[i - 1])]
+            fps = 60 if len(deduped) == len(video_frames) else 30
+            imageio.mimwrite(out, deduped, fps=fps, codec="libx264", quality=6)
+            print(
+                f"[rollout] video: {out} ({len(deduped)} frames @ {fps} fps,"
+                f" {len(video_frames) - len(deduped)} duplicates dropped)",
+                flush=True,
+            )
 
         round_success = int(success_mask[:batch].sum().item())
         success_count += round_success

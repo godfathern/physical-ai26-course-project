@@ -264,14 +264,34 @@ def _on_episode_done(
     return next_episode_idx, current_recorded_demo_count, start_record_state, False, successes
 
 
+# Note on video encoding: LeIsaac writes datasets with LeRobot's software AV1
+# encoder (meta/info.json records "video.codec": "av1"). Patching
+# LeRobotDataset.create() to request NVENC does not change it -- the patch runs
+# but the codec stays av1, so the recorder reaches the encoder by some other
+# path. Not worth chasing: collection runs at ~1.6 min per episode on an idle
+# machine, so encoding is not the bottleneck, and AV1 decodes fine for training.
+# (The 18 min/episode seen on 2026-12-06 was contention with five concurrent
+# services.)
+
+
 def main():
     """Run a state machine in a LeIsaac manipulation environment."""
     task_name = args_cli.task
-    if task_name not in TASK_REGISTRY:
+    registry_key = task_name
+    if registry_key not in TASK_REGISTRY:
+        # Variants of a registered task (e.g. HCIS-CupStacking-SingleArm-Wide-v0,
+        # which only widens the domain-randomization ranges) reuse its state
+        # machine: strip the extra name part and look the base task up again.
+        parts = task_name.split("-")
+        if len(parts) > 3:
+            base = "-".join(parts[:-2] + parts[-1:])
+            if base in TASK_REGISTRY:
+                registry_key = base
+    if registry_key not in TASK_REGISTRY:
         raise ValueError(
             f"Task '{task_name}' is not registered in TASK_REGISTRY.\nAvailable tasks: {list(TASK_REGISTRY.keys())}"
         )
-    SMClass, device = TASK_REGISTRY[task_name]
+    SMClass, device = TASK_REGISTRY[registry_key]
 
     output_dir = os.path.dirname(args_cli.dataset_file)
     output_file_name = os.path.splitext(os.path.basename(args_cli.dataset_file))[0]
