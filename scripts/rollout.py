@@ -158,6 +158,15 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--temporal_ensemble_coeff",
+    type=float,
+    default=None,
+    help=(
+        "Enable ACT temporal ensembling with this coefficient and infer every step."
+        " The original ACT work uses 0.01. Forces --policy_action_horizon to 1."
+    ),
+)
+parser.add_argument(
     "--ablate_images",
     type=str,
     default="none",
@@ -362,6 +371,7 @@ class LeRobotSyncPolicy:
         pretrained_name_or_path: str,
         camera_infos: dict[str, tuple[int, int]],
         actions_per_chunk: int | None,
+        temporal_ensemble_coeff: float | None,
         device: str,
         debug_policy_shapes: bool = False,
     ):
@@ -385,6 +395,8 @@ class LeRobotSyncPolicy:
         self.policy = policy_class.from_pretrained(pretrained_name_or_path, local_files_only=True)
         self.policy.to(device)
         self.policy.eval()
+        if temporal_ensemble_coeff is not None:
+            self._enable_temporal_ensembling(temporal_ensemble_coeff)
         if actions_per_chunk is not None:
             self._override_n_action_steps(actions_per_chunk)
         print(f"[SyncPolicy] {self._config_horizon_summary()}", flush=True)
@@ -400,6 +412,32 @@ class LeRobotSyncPolicy:
             postprocessor_overrides={"device_processor": device_override},
         )
         print("Local LeRobot policy is ready.", flush=True)
+
+    def _enable_temporal_ensembling(self, coeff: float) -> None:
+        """Turn on ACT's temporal ensembling on an already-loaded checkpoint.
+
+        ACTPolicy builds its ensembler in __init__ when config.temporal_ensemble_coeff
+        is set (modeling_act.py), so setting the field on a loaded policy is not
+        enough -- the ensembler has to be constructed here as well. With it on, the
+        policy infers at every step and averages the overlapping predictions with
+        weights exp(-coeff * i), instead of running a chunk open loop; n_action_steps
+        must be 1 for that path.
+        """
+        from lerobot.policies.act.modeling_act import ACTTemporalEnsembler
+
+        config = self.policy.config
+        if getattr(config, "type", None) != "act":
+            raise ValueError(
+                f"--temporal_ensemble_coeff only applies to ACT, got '{getattr(config, 'type', '?')}'."
+            )
+        config.temporal_ensemble_coeff = coeff
+        config.n_action_steps = 1
+        self.policy.temporal_ensembler = ACTTemporalEnsembler(coeff, config.chunk_size)
+        print(
+            f"[SyncPolicy] temporal ensembling on, coeff={coeff}, chunk_size={config.chunk_size}",
+            flush=True,
+        )
+        self.reset()
 
     def _override_n_action_steps(self, n_action_steps: int) -> None:
         """Replace n_action_steps of the loaded checkpoint, within the limits the policy supports."""
@@ -637,6 +675,10 @@ def main():
     # Same action space and robot settings as data collection.
     env_cfg.use_joint_position_actions()
     env_cfg.seed = args_cli.seed
+    # Upstream fix 99327bf (course announcement 2026-12-09): without this, the first
+    # two camera frames after a reset still show the previous episode, which biases
+    # the measured success rate downwards.
+    env_cfg.num_rerenders_on_reset = 5
     print(f"[rollout] seed = {env_cfg.seed}", flush=True)
     if args_cli.episode_length_s is not None:
         env_cfg.episode_length_s = args_cli.episode_length_s
@@ -703,6 +745,7 @@ def main():
         pretrained_name_or_path=args_cli.policy_checkpoint_path,
         camera_infos=camera_infos,
         actions_per_chunk=args_cli.policy_action_horizon,
+        temporal_ensemble_coeff=args_cli.temporal_ensemble_coeff,
         device=args_cli.device,
         debug_policy_shapes=args_cli.debug_policy_shapes,
     )
