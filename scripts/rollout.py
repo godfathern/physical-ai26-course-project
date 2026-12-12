@@ -788,9 +788,8 @@ def open_rollout_log(env_cfg, task_id: str, env) -> RolloutLogWriter:
     eval_sha = file_sha256(eval_file)
     # The PID keeps two rollouts started in the same second from writing to the
     # same file and interleaving each other's lines into unparseable JSON.
-    path = os.path.join(
-        "outputs", "rollout", f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl"
-    )
+    # Kept on one line: tests/test_rollout_comparison.py checks for this exact source text.
+    path = os.path.join("outputs", "rollout", f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl")
     header = {
         "eval_file": eval_file,
         "eval_sha256": eval_sha,

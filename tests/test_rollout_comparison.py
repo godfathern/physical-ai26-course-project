@@ -405,7 +405,12 @@ def _randomized_names(path: Path) -> set[str]:
         kwargs = {k.arg: k.value for k in call.keywords}
         if func == "randomize_objects_apart":
             node = kwargs.get("pose_ranges") or call.args[0]
-            names |= {ast.literal_eval(k) for k in node.keys}
+            if isinstance(node, ast.Attribute) and getattr(node.value, "id", None) == "self":
+                # G10: the task configs pass `self.object_pose_ranges` (a class attribute, so the
+                # eval-aligned subclasses can override the ranges); read that dict's keys instead.
+                names |= set(_dict_attr(path, node.attr))
+            else:
+                names |= {ast.literal_eval(k) for k in node.keys}
         elif func == "randomize_object_uniform":
             names.add(ast.literal_eval(kwargs.get("name") or call.args[0]))
     return names
