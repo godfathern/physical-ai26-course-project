@@ -13,11 +13,22 @@ graded area barely overlap:
   Here the graded jitter (+-0.03 m) is tighter than the default collection's
   (+-0.05 m); the areas still miss because the base positions differ.
 
+The lighting differs too, which matters as much for a vision policy:
+
+  factor                        default collection    graded evaluation
+  light intensity               4500 - 5500           2500 - 8000
+  light colour temperature (K)  5300 - 5900           3000 - 6500
+  instruction wording weights   name .99 / colour .01 name .5 / colour .5
+
+The repository's own coverage check agrees: `scripts/store.py compare` places 0 of 20
+graded episodes inside the coverage of a dataset collected with the defaults (toy_v1),
+and 20 of 20 inside one collected with this variant (toy_aligned_v1).
+
 This variant sets every randomized factor -- object base positions, pose
 jitter, light intensity and color temperature, and the reference-form weights
 -- to the evaluation's own values, so a dataset collected here covers the area
 the policy is graded on. It is the "after" condition of the coverage-driven
-data generation loop (report section 6.1).
+data generation loop described in the report (toy_v1 = before, toy_aligned_v1 = after).
 """
 
 from isaaclab.utils import configclass

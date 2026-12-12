@@ -6,6 +6,14 @@
 #
 # Check on it with:  systemctl --user status <unit>   /  tail logs/<unit>.log
 # Stop it with:      systemctl --user stop <unit>
+#
+# Machine-specific (G10 ran everything on the lab machine "Poseidon"):
+#   * REPO below is our checkout path; change it on another machine.
+#   * CUDA_VISIBLE_DEVICES=0 pins the job to GPU 0, the GPU set aside for this course
+#     project there. Edit it if your free GPU is a different one.
+#   * CPUQuota=600% has NO effect on Poseidon: its user systemd has no cpu controller.
+#     To cap CPU there, prefix the command with `taskset -c <cores>` instead.
+#   * MemoryMax is enforced; a job that exceeds it is killed (logged in the journal).
 set -euo pipefail
 UNIT="$1"; MEM="$2"; shift 2
 REPO="/train-data2/ethan/workspace/physical-ai26-course-project"

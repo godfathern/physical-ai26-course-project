@@ -180,6 +180,13 @@ class ToyBlocksCollectionEnvCfg(SingleArmFrankaTaskEnvCfg):
     reference_weights: dict[str, float] = {"name": 0.99, "color": 0.01}
 
     # --- Domain-randomization ranges used by __post_init__ (overridable by subclasses) ---
+    # G10 change: in the course version these values were written inline in the
+    # randomize_objects_apart(...) / randomize_light_conditions(...) calls below. We only
+    # moved them into class fields -- the default VALUES are unchanged -- so that a
+    # subclass can override them without copying __post_init__. The one subclass that does
+    # is ToyBlocksCollectionEvalAlignedEnvCfg (toy_blocks_collection_eval_aligned_env_cfg.py),
+    # which sets them to the graded evaluation's values. Datasets: toy_v1 was collected with
+    # these defaults, toy_aligned_v1 with the aligned subclass.
     object_pose_ranges: dict[str, dict[str, tuple[float, float]]] = {
         "green_block": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},
         "blue_block": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},

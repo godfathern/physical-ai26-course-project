@@ -282,6 +282,10 @@ def main():
         # Variants of a registered task (e.g. HCIS-CupStacking-SingleArm-Wide-v0,
         # which only widens the domain-randomization ranges) reuse its state
         # machine: strip the extra name part and look the base task up again.
+        # G10 toy blocks example: "HCIS-ToyBlocksCollection-SingleArm-EvalAligned-v0"
+        # -> parts[:-2] + parts[-1:] -> "HCIS-ToyBlocksCollection-SingleArm-v0", whose
+        # scripted state machine then collects toy_aligned_v1. Only the randomization
+        # differs between the two task ids, never the scripted motion.
         parts = task_name.split("-")
         if len(parts) > 3:
             base = "-".join(parts[:-2] + parts[-1:])

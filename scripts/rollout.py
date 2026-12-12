@@ -5,6 +5,44 @@
 # @ SHA 6b933e80786a69eb27d47503d11725c9c846566e), trimmed to local LeRobot
 # inference and extended with a dual-viewport setup, a debug shape printer,
 # and an in-process LeRobotSyncPolicy.
+#
+# -----------------------------------------------------------------------------
+# Group 10 (G10) changes relative to the course version (HCIS-lab upstream 99327bf)
+# -----------------------------------------------------------------------------
+# Read this first if you are a teammate. None of these changes alter what the
+# policy sees or how success is judged on the graded task with default flags;
+# the graded numbers in the report were taken with exactly these defaults.
+#
+# Always on (do not change results):
+#   * Headless fix -- setup_dual_viewports() returns immediately with --headless.
+#     The viewport docking it does blocks forever when there is no window system;
+#     on 2026-12-11 that hung 4 of 5 evaluation runs.
+#   * flush=True on the per-round progress prints, so log files show progress
+#     live instead of tens of minutes late (a watchdog once killed a healthy run).
+#   * Per-block final placement in the rollout log (factors.final_placement):
+#     each block's offset from the box in the box frame and whether it is inside
+#     the success ranges, taken on the last step before the episode ended. The
+#     graded success flag is all-or-nothing; this shows "got 2 of 3 in" vs "none".
+#   * Execution fingerprint in the rollout log header (header.run): hashes of this
+#     file and of the policy weights, the n_action_steps actually used, step_dt
+#     and the flags below. Added after the same checkpoint scored 0/20 on 12/09 and
+#     20/20 on 12/12 -- the 12/09 run had overridden n_action_steps to 10.
+#   * num_rerenders_on_reset = 5 -- the course's own fix from 2026-12-09 (the first
+#     camera frames after a reset still showed the previous episode). Upstream has it.
+#
+# Opt-in flags (all OFF by default; none was used for the graded numbers):
+#   --save_video DIR            one MP4 per episode from the front camera (what the
+#                               policy sees); recording does not change the rollout.
+#   --temporal_ensemble_coeff   ACT's temporal ensembling (infer every step, average
+#                               overlapping chunks).
+#   --ablate_images MODE        diagnostic: hide the live camera image from the policy.
+#   --reset_joint_targets       also reset the arm's PD targets between rounds.
+#   --isolate_policy_rng        run policy inference on its own torch RNG stream so a
+#                               stochastic policy (Diffusion) does not shift the reset
+#                               randomization; makes rounds comparable across policies.
+#
+# Diagnostic task variants (not graded) live in diag/ and are passed with --task.
+# -----------------------------------------------------------------------------
 
 """Run local LeRobot policy inference in the same process as Isaac Sim."""
 
@@ -186,6 +224,17 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--isolate_policy_rng",
+    action="store_true",
+    help=(
+        "Run each policy inference on its own torch RNG stream (CPU and CUDA), restoring the"
+        " simulator's stream afterwards. Diffusion Policy draws denoising noise from the global"
+        " torch RNG that the reset randomization also uses, so without this its rounds start"
+        " from different block positions than a deterministic policy's rounds under the same"
+        " --seed. Off by default, matching the course rollout."
+    ),
+)
+parser.add_argument(
     "--num_envs",
     type=int,
     default=1,
@@ -211,8 +260,9 @@ from typing import Any
 import omni.kit.app
 
 # The dual viewports are a human-facing convenience; the policy's observations
-# come from IsaacLab Camera sensors, not from a viewport. In headless runs the
-# UI extensions aren't loaded at all, so importing them raises ModuleNotFound.
+# come from IsaacLab Camera sensors, not from a viewport. Importing the UI
+# extensions can still succeed in a headless run (--enable_cameras loads them),
+# so a successful import does NOT mean there is a window system to dock into.
 try:
     import omni.ui as ui
     import omni.kit.viewport.utility as vp_util
@@ -230,6 +280,7 @@ import omni
 import torch
 from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.sensors import Camera
+from isaaclab.utils.math import quat_apply_inverse
 from isaaclab_tasks.utils import parse_env_cfg
 from lerobot.async_inference.helpers import raw_observation_to_observation
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
@@ -245,8 +296,16 @@ from simulator.utils.rollout_log import RolloutLogWriter, asset_pose, file_sha25
 
 
 def setup_dual_viewports():
-    """Setup dual viewports: wrist camera view and front camera view."""
-    if not _HAS_UI:
+    """Setup dual viewports: wrist camera view and front camera view.
+
+    Purely cosmetic: the policy's images come from IsaacLab Camera sensors, so
+    skipping this changes no measured result. It must be skipped when headless.
+    omni.ui imports fine under --enable_cameras, so _HAS_UI alone let the docking
+    path run with no window system behind it, where it blocks forever -- on
+    2026-12-11 that hung 4 of 5 evaluation runs right after the policy loaded,
+    costing about 5 hours before the watchdog gave up.
+    """
+    if args_cli.headless or not _HAS_UI:
         print("[rollout] headless: skipping dual-viewport setup", flush=True)
         return
     perspective_path = "/World/envs/env_0/Robot/panda_hand/wrist"
@@ -374,9 +433,24 @@ class LeRobotSyncPolicy:
         temporal_ensemble_coeff: float | None,
         device: str,
         debug_policy_shapes: bool = False,
+        isolate_rng_seed: int | None = None,
     ):
         self.device = device
         self.debug_policy_shapes = debug_policy_shapes
+        # (cpu_state, cuda_states) of the policy's private RNG stream, or None when the
+        # policy shares the global stream with the simulator (the course default).
+        self._policy_rng = None
+        if isolate_rng_seed is not None:
+            cpu = torch.get_rng_state()
+            cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            torch.manual_seed(isolate_rng_seed)
+            self._policy_rng = (
+                torch.get_rng_state(),
+                torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            )
+            torch.set_rng_state(cpu)
+            if cuda is not None:
+                torch.cuda.set_rng_state_all(cuda)
         self.state_joint_names = FRANKA_JOINT_NAMES
         self.action_dim = 8
 
@@ -574,7 +648,31 @@ class LeRobotSyncPolicy:
             obs_batch.append(self._prepare_observation(raw_observation))
 
         observation = self._collate_observations(obs_batch)
-        action_tensor = self._predict_lerobot_actions(observation)
+        if self._policy_rng is None:
+            # Course default: the policy shares torch's global RNG with the simulator.
+            action_tensor = self._predict_lerobot_actions(observation)
+        else:
+            # --isolate_policy_rng: swap in the policy's own RNG state, run inference,
+            # save where the policy's stream got to, then put the simulator's state back.
+            # Diffusion Policy samples denoising noise with torch.randn; without this swap
+            # every inference would advance the same stream the reset randomization draws
+            # block positions from, so a Diffusion run and an ACT run with the same --seed
+            # would start their rounds 2, 3, ... from different positions.
+            sim_cpu = torch.get_rng_state()
+            sim_cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            torch.set_rng_state(self._policy_rng[0])
+            if self._policy_rng[1] is not None:
+                torch.cuda.set_rng_state_all(self._policy_rng[1])
+            try:
+                action_tensor = self._predict_lerobot_actions(observation)
+            finally:
+                self._policy_rng = (
+                    torch.get_rng_state(),
+                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                )
+                torch.set_rng_state(sim_cpu)
+                if sim_cuda is not None:
+                    torch.cuda.set_rng_state_all(sim_cuda)
         actions = self._convert_actions_to_leisaac(action_tensor)
         # actions: (num_envs, action_dim) — one action per env for this step.
         return torch.from_numpy(actions)
@@ -635,6 +733,51 @@ def _repo_relative(path: str) -> str:
     return path if relative.startswith("..") else relative
 
 
+def _sha256_stream(path: str) -> str:
+    """SHA-256 read in 16 MB chunks: checkpoints can be gigabytes."""
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def run_fingerprint(env) -> dict:
+    """What actually ran: code and weight hashes, and the action horizon in effect."""
+    ckpt = args_cli.policy_checkpoint_path
+    cfg_path = os.path.join(ckpt, "config.json")
+    cfg = _json.load(open(cfg_path)) if os.path.isfile(cfg_path) else {}
+    weights = os.path.join(ckpt, "model.safetensors")
+    if args_cli.temporal_ensemble_coeff is not None:
+        effective_k = 1
+    elif args_cli.policy_action_horizon is not None:
+        effective_k = args_cli.policy_action_horizon
+    else:
+        effective_k = cfg.get("n_action_steps")
+    try:
+        from importlib.metadata import version as _pkg_version
+        lerobot_version = _pkg_version("lerobot")
+    except Exception:  # noqa: BLE001
+        lerobot_version = None
+    return {
+        "rollout_sha256": file_sha256(os.path.abspath(__file__)),
+        "weights_sha256": _sha256_stream(weights) if os.path.isfile(weights) else None,
+        "policy_type": cfg.get("type"),
+        "chunk_size": cfg.get("chunk_size"),
+        "horizon": cfg.get("horizon"),
+        "n_obs_steps": cfg.get("n_obs_steps"),
+        "checkpoint_n_action_steps": cfg.get("n_action_steps"),
+        "effective_n_action_steps": effective_k,
+        "temporal_ensemble_coeff": args_cli.temporal_ensemble_coeff,
+        "ablate_images": args_cli.ablate_images,
+        "reset_joint_targets": args_cli.reset_joint_targets,
+        "isolate_policy_rng": args_cli.isolate_policy_rng,
+        "step_dt": float(env.step_dt),
+        "lerobot_version": lerobot_version,
+    }
+
+
 def open_rollout_log(env_cfg, task_id: str, env) -> RolloutLogWriter:
     """Start the per-episode log outputs/rollout/<timestamp>.jsonl, read by `store.py compare --rollout-log`.
 
@@ -659,6 +802,13 @@ def open_rollout_log(env_cfg, task_id: str, env) -> RolloutLogWriter:
         "robot_base": asset_pose(env.scene, "robot"),
         "fixed_objects": {name: asset_pose(env.scene, name) for name in getattr(env_cfg, "fixed_object_names", [])},
     }
+    # Execution fingerprint. On 2026-12-09 the same checkpoint path scored 0/20 and on
+    # 2026-12-12 20/20, and the log could not say why: it turned out the first run had
+    # overridden n_action_steps to 10. Record what actually ran. Never let this fail a run.
+    try:
+        header["run"] = run_fingerprint(env)
+    except Exception as exc:  # noqa: BLE001
+        header["run"] = {"error": repr(exc)}
     writer = RolloutLogWriter(path, header)
     print(f"[rollout] per-episode log: {writer.path}", flush=True)
 
@@ -748,18 +898,39 @@ def main():
         temporal_ensemble_coeff=args_cli.temporal_ensemble_coeff,
         device=args_cli.device,
         debug_policy_shapes=args_cli.debug_policy_shapes,
+        isolate_rng_seed=(args_cli.seed + 1_000_003) if args_cli.isolate_policy_rng else None,
     )
 
     # The success DoneTerm compares two assets' root positions; log that same
     # offset so failures are measurable. Names come from the term's own params,
     # so this follows whatever the task's success criterion uses.
     offset_assets = None
+    placement_cfg = None
     success_term = getattr(env_cfg.terminations, "success", None)
     if success_term is not None:
-        cfgs = [v for v in getattr(success_term, "params", {}).values() if hasattr(v, "name")]
+        params = getattr(success_term, "params", {})
+        cfgs = [v for v in params.values() if hasattr(v, "name")]
         if len(cfgs) == 2:
             offset_assets = (cfgs[0].name, cfgs[1].name)
             print(f"[rollout] logging final offset: {offset_assets[0]} - {offset_assets[1]}", flush=True)
+        elif len(cfgs) > 2:
+            # Tasks that put several objects into one container (toy blocks: three blocks
+            # + storage_box). The container is the last SceneEntityCfg, which is how these
+            # terms are written. The success flag is all-or-nothing, so on its own it cannot
+            # separate "never picks anything up" from "gets two of three in" -- both read 0.
+            # Logging each object's final offset in the container frame (the same frame the
+            # success term measures in) recovers that, and it is what the failure breakdown
+            # in the report is built from.
+            placement_cfg = {
+                "objects": [c.name for c in cfgs[:-1]],
+                "container": cfgs[-1].name,
+                "ranges": {k: params[k] for k in ("x_range", "y_range", "z_range") if k in params},
+            }
+            print(
+                f"[rollout] logging final placement: {placement_cfg['objects']} "
+                f"in the {placement_cfg['container']} frame",
+                flush=True,
+            )
 
     rate_limiter = RateLimiter(args_cli.step_hz)
     controller = Controller()
@@ -787,9 +958,14 @@ def main():
             if max_episode_count <= 0
             else min(num_envs, max_episode_count - episodes_done)
         )
+        # flush: stdout is block-buffered when redirected to a file, so without
+        # this the round-by-round progress sits in the buffer for tens of minutes
+        # and the run looks hung to anything watching the log (a watchdog killed
+        # a healthy evaluation this way on 2026-12-11).
         print(
             f"[Evaluation] Evaluating episodes {episodes_done + 1}-{episodes_done + batch} "
-            f"across {num_envs} parallel env(s)..."
+            f"across {num_envs} parallel env(s)...",
+            flush=True,
         )
 
         if needs_reset:
@@ -812,6 +988,7 @@ def main():
         # Read before env.step(), because IsaacLab auto-resets a terminated env
         # inside step() and the post-step pose is already the next episode's.
         last_offset: list[dict | None] = [None] * num_envs
+        last_placement: list[dict | None] = [None] * num_envs
 
         while simulation_app.is_running():
             with torch.inference_mode():
@@ -843,6 +1020,42 @@ def main():
                                 "dz": float(d[2]),
                             }
 
+                if placement_cfg is not None:
+                    try:
+                        container = env.scene[placement_cfg["container"]]
+                        c_pos = container.data.root_pos_w
+                        c_quat = container.data.root_quat_w
+                        ranges = placement_cfg["ranges"]
+                        for e in range(batch):
+                            if bool(done_mask[e]):
+                                continue
+                            objs = {}
+                            for name in placement_cfg["objects"]:
+                                off = quat_apply_inverse(
+                                    c_quat, env.scene[name].data.root_pos_w - c_pos
+                                )[e]
+                                off = off.detach().cpu().numpy()
+                                entry = {
+                                    "dx": float(off[0]),
+                                    "dy": float(off[1]),
+                                    "dz": float(off[2]),
+                                }
+                                if len(ranges) == 3:
+                                    entry["inside"] = bool(
+                                        ranges["x_range"][0] < off[0] < ranges["x_range"][1]
+                                        and ranges["y_range"][0] < off[1] < ranges["y_range"][1]
+                                        and ranges["z_range"][0] < off[2] < ranges["z_range"][1]
+                                    )
+                                objs[name] = entry
+                            rec: dict = {"objects": objs}
+                            if len(ranges) == 3:
+                                rec["num_inside"] = sum(1 for v in objs.values() if v["inside"])
+                                rec["num_objects"] = len(objs)
+                            last_placement[e] = rec
+                    except Exception as exc:  # logging must never break an evaluation
+                        print(f"[rollout] final-placement logging disabled: {exc}", flush=True)
+                        placement_cfg = None
+
                 actions = policy.get_action(policy_obs_dict).to(env.device)
                 obs_dict, _, reset_terminated, reset_time_outs, _ = env.step(actions)
 
@@ -861,6 +1074,8 @@ def main():
             factors = dict(round_factors[e])
             if last_offset[e] is not None:
                 factors["final_offset"] = last_offset[e]
+            if last_placement[e] is not None:
+                factors["final_placement"] = last_placement[e]
             rollout_log.write_episode(episodes_done + e, status, factors, instruction)
         rollout_log.flush()
 
@@ -894,7 +1109,8 @@ def main():
         print(
             f"[Evaluation] round done: {round_success}/{batch} succeeded; "
             f"cumulative success rate: {success_count / episodes_done:.3f} "
-            f"[{success_count}/{episodes_done}]"
+            f"[{success_count}/{episodes_done}]",
+            flush=True,
         )
 
     if max_episode_count > 0:
