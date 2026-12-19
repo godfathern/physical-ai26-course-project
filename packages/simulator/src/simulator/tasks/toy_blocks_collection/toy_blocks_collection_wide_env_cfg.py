@@ -38,7 +38,12 @@ simulator/datagen/state_machine/toy_blocks_collection_wide.py (pre-grasp offset 
 import torch
 from isaaclab.utils import configclass
 
-from simulator.utils.domain_randomization import reset_objects_apart
+from simulator.utils.domain_randomization import (
+    _episode_seed,
+    _is_explicit_rollout_reset,
+    _rollout_episode_id,
+    reset_objects_apart,
+)
 
 from .toy_blocks_collection_env_cfg import ToyBlocksCollectionEnvCfg
 
@@ -76,9 +81,39 @@ def sample_wide_layout(n: int, device, generator=None) -> torch.Tensor:
     return out
 
 
+def _wide_layout_for_reset(env, env_ids: torch.Tensor) -> torch.Tensor:
+    """(len(env_ids), 3, 2) layout for this reset.
+
+    Data collection (no rollout episode ids): global torch RNG, as before.
+    scripts/rollout.py (env._rollout_episode_ids set): same contract as reset_objects_apart, so
+    DevWide scenes are the same for every policy under one --seed:
+      * explicit round reset -> layout drawn from a generator keyed by (seed, episode id);
+      * IsaacLab auto-reset inside step() -> restore the stored layout, consume no randomness.
+    """
+    ids = env_ids.tolist()
+    episode_ids = [_rollout_episode_id(env, int(i)) for i in ids]
+    if not episode_ids or episode_ids[0] is None:
+        return sample_wide_layout(len(ids), env.device)
+
+    stored = getattr(env, "_rollout_wide_layout", None)
+    if not _is_explicit_rollout_reset(env) and stored is not None:
+        return stored[env_ids]
+
+    xy = torch.empty(len(ids), len(BLOCKS), 2, device=env.device)
+    for row, episode_id in enumerate(episode_ids):
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(_episode_seed(env, "wide_layout", episode_id))
+        xy[row] = sample_wide_layout(1, "cpu", generator=gen)[0].to(env.device)
+    if stored is None:
+        stored = torch.zeros(env.num_envs, len(BLOCKS), 2, device=env.device)
+    stored[env_ids] = xy
+    env._rollout_wide_layout = stored
+    return xy
+
+
 def reset_blocks_wide(env, env_ids: torch.Tensor) -> None:
     """Reset event: place the three blocks by sample_wide_layout; keep default height/orientation."""
-    xy = sample_wide_layout(len(env_ids), env.device)
+    xy = _wide_layout_for_reset(env, env_ids)
     for i, name in enumerate(BLOCKS):
         asset = env.scene[name]
         root = asset.data.default_root_state[env_ids].clone()

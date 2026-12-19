@@ -38,13 +38,14 @@ import sys
 from pathlib import Path
 
 import torch
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 
 from simulator.tasks.toy_blocks_collection.toy_blocks_collection_wide_env_cfg import (
     LAYOUT_C,
     reset_blocks_wide,
 )
-from simulator.utils.domain_randomization import randomize_light
+from simulator.utils.domain_randomization import _episode_rng, _rollout_episode_id, randomize_light
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _ta_eval import ta  # noqa: E402  (unmodified graded eval file, loaded under a private name)
@@ -56,15 +57,24 @@ DEV_COLOR_TEMPERATURE = (2500.0, 7500.0)
 
 
 class randomize_light_two_bands(randomize_light):
-    """Like randomize_light, but the intensity comes from one of two bands (chosen 50/50 per reset).
+    """Like randomize_light, but the intensity comes from one of two bands (chosen 50/50 per episode).
 
-    Uses the same private, seed-derived RNG as randomize_light, so runs are reproducible."""
+    Under scripts/rollout.py the band is keyed by (seed, counted episode id), like every other
+    rollout factor, so it does not depend on how many auto-resets happened before (which depends
+    on the policy) and each env gets its own band. Auto-resets restore the stored light in the
+    parent class, whatever band is passed. Outside rollout the private seeded RNG is used."""
 
     def __call__(self, env, env_ids, intensity_bands, color_variation, textures,
                  color_temperature_range=None, asset_cfg=None):
-        band = intensity_bands[0] if self._rng.random() < 0.5 else intensity_bands[1]
         kw = {} if asset_cfg is None else {"asset_cfg": asset_cfg}
-        return super().__call__(env, env_ids, band, color_variation, textures, color_temperature_range, **kw)
+        name = (asset_cfg or SceneEntityCfg("light")).name
+        ids = list(range(env.num_envs) if env_ids is None else sorted(env_ids.tolist()))
+        for env_id in ids:
+            episode_id = _rollout_episode_id(env, env_id)
+            rng = self._rng if episode_id is None else _episode_rng(env, f"light_band:{name}", episode_id)
+            band = intensity_bands[0] if rng.random() < 0.5 else intensity_bands[1]
+            one = torch.tensor([env_id], device=env.device)
+            super().__call__(env, one, band, color_variation, textures, color_temperature_range, **kw)
 
 
 def _placement(cfg):

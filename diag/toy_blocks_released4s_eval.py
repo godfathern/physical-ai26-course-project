@@ -91,7 +91,8 @@ def toys_released_held(
     robot = env.scene["robot"]
     finger_ids, _ = robot.find_joints("panda_finger_joint.*")
     fingers = robot.data.joint_pos[:, finger_ids]  # (n, 2), metres per finger
-    hand = env.scene["ee_frame"].data.target_pos_w[:, 0, :]  # panda_hand position, world frame
+    # ee_frame target 0 is "end_effector": panda_hand + 0.1034 m along its z (between the fingertips).
+    hand = env.scene["ee_frame"].data.target_pos_w[:, 0, :]
     block_w = torch.stack([env.scene[c.name].data.root_pos_w for c in blocks], dim=1)
     ee_dist = (block_w - hand[:, None, :]).norm(dim=-1).min(dim=1).values
     released = (fingers >= finger_open_min).all(dim=1) | (ee_dist > ee_clear_m)
