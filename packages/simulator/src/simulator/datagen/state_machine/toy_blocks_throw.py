@@ -192,7 +192,11 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
             target = self._stop_pose if self._stop_pose is not None else self._planar_pose(FOLLOW_J246, n, device)
             gripper = open_
             block = env.scene[obj_name].data
-            self._trace("flight", obj_name, block.root_pos_w[0], block.root_lin_vel_w[0])
+            box_pos = env.scene[base._STORAGE_BOX_NAME].data.root_pos_w[0]
+            self._trace(
+                "flight", obj_name, block.root_pos_w[0], block.root_lin_vel_w[0],
+                box=[round(float(x), 4) for x in box_pos],
+            )
             if self._step_count == self._events_dt[self._event] - 1:
                 self._judge_throw(env, obj_name)
         else:  # PH_RETURN
