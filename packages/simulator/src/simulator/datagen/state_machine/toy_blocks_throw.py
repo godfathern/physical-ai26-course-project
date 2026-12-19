@@ -23,24 +23,30 @@ lagging its targets) it still reaches the box, later in the swing. Release point
 ~1.5 m above the floor, block speed ~2 m/s.
 
 **When to let go is decided from physics, every step** (``throw_planning.release_decision``): take the held
-block's real position and velocity, predict its ballistic landing point, and open the gripper as soon as that
-point reaches the box. So the release adapts to however fast the arm really moved. If it never reaches the
+block's real position, velocity and acceleration, look ahead by the time the fingers take to open (the block is
+still being accelerated by the swing meanwhile), predict its ballistic landing point from there, and open the
+gripper as soon as that point reaches the box. So the release adapts to however fast the arm really moved. If it never reaches the
 box, the gripper opens at the end of the swing anyway (that throw will fall short; the log says "fallback").
 
 After each throw, a block that did not land in the box marks that env as failed; when every env has failed,
 the episode ends early, so failed attempts cost less collection time.
 
 Tuning on Brev, without recording (see docs/throw_task.md): each throw prints one ``[throw]`` line with the
-release speed, the predicted and the actual landing distance. Three environment variables adjust it without
+release speed, the predicted and the actual landing distance. Environment variables adjust it without
 editing code:
 
     G10_THROW_AIM_BIAS  metres added to the aim distance (default 0.0; + if throws land short, - if long)
-    G10_THROW_LEAD_S    seconds of look-ahead for the gripper's opening delay (default 0.033 = 2 steps)
+    G10_THROW_LEAD_S    seconds the fingers take to let go (default 0.083 = 5 steps; larger = releases
+                        earlier = shorter throws)
     G10_THROW_SWING_S   swing duration in seconds (default 0.55; smaller = faster swing = longer throws)
+    G10_THROW_TRACE     file path: append one JSON line per step of every swing and flight for env 0
+                        (block position, velocity, acceleration, predicted landing, gripper state), to
+                        calibrate the numbers above from what really happened
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
 
@@ -58,8 +64,9 @@ FOLLOW_J246 = (0.60, -0.55, 3.05)
 THROW_J7 = math.pi / 4.0  # wrist roll during the swing (the rest pose's value)
 
 SWING_S = float(os.environ.get("G10_THROW_SWING_S", "0.55"))
-RELEASE_LEAD_S = float(os.environ.get("G10_THROW_LEAD_S", str(2.0 / 60.0)))
+RELEASE_LEAD_S = float(os.environ.get("G10_THROW_LEAD_S", str(5.0 / 60.0)))
 AIM_BIAS = float(os.environ.get("G10_THROW_AIM_BIAS", "0.0"))
+TRACE_PATH = os.environ.get("G10_THROW_TRACE", "")
 LAND_Z_ABOVE_BOX = 0.05  # predicted landing height: 5 cm above the box bottom (inside its 11 cm walls)
 MIN_SWING_STEPS_BEFORE_RELEASE = 3
 
@@ -86,6 +93,7 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
     def __init__(self) -> None:
         super().__init__()
         self._events_dt = list(PHASE_DURATIONS) * len(base._OBJECT_NAMES)
+        self._throw_count: int = 0  # throws so far in this run (not reset per episode), for the trace file
         self._clear_throw_state()
 
     def _clear_throw_state(self) -> None:
@@ -94,6 +102,7 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         self._released: torch.Tensor | None = None  # (num_envs,) bool, gripper opened in this throw
         self._failed: torch.Tensor | None = None  # (num_envs,) bool, a block missed the box this episode
         self._release_note: str = ""
+        self._prev_block_vel: torch.Tensor | None = None  # (num_envs, 3), for the held block's acceleration
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -122,6 +131,8 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
                 self._aim_j1 = self._aim_joint1(env)
                 self._released = torch.zeros(n, dtype=torch.bool, device=device)
                 self._release_note = ""
+                self._prev_block_vel = None
+                self._throw_count += 1
             s = smoothstep(self._step_count / max(self._events_dt[self._event] - 1, 1)).to(device)
             windup = self._planar_pose(WINDUP_J246, n, device)
             target = self._q_phase_start + (windup - self._q_phase_start) * s
@@ -134,6 +145,8 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         elif phase == PH_FLIGHT:
             target = self._planar_pose(FOLLOW_J246, n, device)
             gripper = open_
+            block = env.scene[obj_name].data
+            self._trace("flight", obj_name, block.root_pos_w[0], block.root_lin_vel_w[0])
             if self._step_count == self._events_dt[self._event] - 1:
                 self._judge_throw(env, obj_name)
         else:  # PH_RETURN
@@ -211,14 +224,18 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
 
         block = env.scene[obj_name]
         box_pos = env.scene[base._STORAGE_BOX_NAME].data.root_pos_w
+        vel = block.data.root_lin_vel_w
+        acc = torch.zeros_like(vel) if self._prev_block_vel is None else (vel - self._prev_block_vel) / dt
+        self._prev_block_vel = vel.clone()
         release, d_land, d_box = release_decision(
             block.data.root_pos_w,
-            block.data.root_lin_vel_w,
+            vel,
             env.scene["robot"].data.root_pos_w[:, :2],
             box_pos[:, :2],
             box_pos[:, 2] + LAND_Z_ABOVE_BOX,
             lead_s=RELEASE_LEAD_S,
             aim_bias=AIM_BIAS,
+            block_acc=acc,
         )
         last_step = self._step_count >= self._events_dt[self._event] - 1
         if self._step_count < MIN_SWING_STEPS_BEFORE_RELEASE:
@@ -235,6 +252,10 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
                 f"predicted landing {float(d_land[0]):.3f} m vs box {float(d_box[0]):.3f} m"
             )
         self._released = self._released | release
+        self._trace(
+            "swing", obj_name, block.data.root_pos_w[0], vel[0], acc[0],
+            d_land=float(d_land[0]), d_box=float(d_box[0]), released=bool(self._released[0]),
+        )
         gripper = torch.where(
             self._released.unsqueeze(-1),
             base._constant_gripper(n, device, base._GRIPPER_OPEN),
@@ -270,6 +291,27 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _trace(self, phase: str, obj_name: str, pos, vel, acc=None, **extra) -> None:
+        """Append one JSON line for env 0 to G10_THROW_TRACE (no-op when the variable is unset)."""
+        if not TRACE_PATH:
+            return
+        row = {
+            "throw": self._throw_count,
+            "block": obj_name,
+            "phase": phase,
+            "step": self._step_count,
+            "pos": [round(float(x), 4) for x in pos],
+            "vel": [round(float(x), 4) for x in vel],
+            "lead_s": RELEASE_LEAD_S,
+            "aim_bias": AIM_BIAS,
+            "swing_s": SWING_S,
+        }
+        if acc is not None:
+            row["acc"] = [round(float(x), 3) for x in acc]
+        row.update(extra)
+        with open(TRACE_PATH, "a") as f:
+            f.write(json.dumps(row) + "\n")
 
     def _planar_pose(self, j246: tuple[float, float, float], n: int, device) -> torch.Tensor:
         """Full 7-joint arm target: joint 1 aimed at the box, joints 2/4/6 from ``j246``, 3 and 5 at 0."""

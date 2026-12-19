@@ -185,6 +185,22 @@ def test_lead_time_predicts_from_the_state_after_the_gripper_delay(planning) -> 
     assert a[0].tolist() == pytest.approx(b[0].tolist(), abs=1e-5)
 
 
+def test_gripper_delay_accounts_for_the_swing_still_accelerating_the_block(planning) -> None:
+    """While the fingers open, the hand keeps accelerating the block; ignoring that makes throws land long."""
+    pos, vel = torch.tensor([[0.0, 0.0, 1.0]]), torch.tensor([[1.8, 0.0, 0.0]])  # lands at ~0.81 m now
+    acc = torch.tensor([[6.0, 0.0, 0.0]])  # the swing is still speeding up
+    box = torch.tensor([[0.9, 0.0]])
+    p2, v2 = planning.extrapolate_held(pos, vel, acc, 0.1)
+    assert p2[0].tolist() == pytest.approx([0.18 + 0.03, 0.0, 1.0], abs=1e-6)  # no gravity while held
+    assert v2[0].tolist() == pytest.approx([2.4, 0.0, 0.0], abs=1e-6)
+    no_delay, _, _ = planning.release_decision(pos, vel, torch.zeros(1, 2), box, 0.0)
+    with_delay, d_land, _ = planning.release_decision(
+        pos, vel, torch.zeros(1, 2), box, 0.0, lead_s=0.1, block_acc=acc
+    )
+    assert not bool(no_delay[0])  # judged on the current speed: too short, keep holding
+    assert bool(with_delay[0]) and float(d_land[0]) > 0.9  # it will leave faster: let go now
+
+
 def test_progress_is_measured_along_the_base_to_box_direction(planning) -> None:
     d_land, d_box = planning.throw_progress(
         torch.tensor([[1.0, 1.0]]), torch.tensor([[1.0, 0.0]]), torch.tensor([[1.0, 2.0]])
@@ -340,3 +356,20 @@ def test_timeline_has_nine_phases_per_block_and_three_blocks(throw_sm) -> None:
     assert throw_sm.ToyBlocksThrowStateMachine.MAX_STEPS >= steps
     # A 60 s episode at 60 Hz (the task's episode length) fits the whole timeline.
     assert steps <= 60 * 60
+
+
+def test_trace_file_records_each_swing_and_flight_step(throw_sm, tmp_path, monkeypatch) -> None:
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setattr(throw_sm, "TRACE_PATH", str(trace))
+    env = _env(1)
+    sm = _sm(throw_sm, env, throw_sm.PH_WINDUP)
+    d = throw_sm.PHASE_DURATIONS
+    _run(sm, env, d[throw_sm.PH_WINDUP] + d[throw_sm.PH_SETTLE] + d[throw_sm.PH_SWING] + d[throw_sm.PH_FLIGHT])
+    import json
+
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    phases = [r["phase"] for r in rows]
+    assert phases.count("swing") == d[throw_sm.PH_SWING] and phases.count("flight") == d[throw_sm.PH_FLIGHT]
+    first = rows[0]
+    assert first["throw"] == 1 and first["block"] == "green_block" and "acc" in first and "d_land" in first
+    assert rows[-1]["released"] if rows[-1]["phase"] == "swing" else rows[d[throw_sm.PH_SWING] - 1]["released"]

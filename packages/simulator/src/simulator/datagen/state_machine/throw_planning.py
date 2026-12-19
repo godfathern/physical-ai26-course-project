@@ -28,10 +28,26 @@ def smoothstep(s: torch.Tensor | float) -> torch.Tensor:
 def advance_ballistic(
     pos: torch.Tensor, vel: torch.Tensor, dt: float, g: float = GRAVITY
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Free-flight state ``dt`` seconds later. Used to look ahead by the gripper's opening delay."""
+    """Free-flight state ``dt`` seconds later.
+
+    Note: predicting the landing point from a later point of the same free flight gives the same landing
+    point, so this is NOT a way to account for the gripper delay; ``extrapolate_held`` is.
+    """
     gvec = torch.zeros_like(vel)
     gvec[:, 2] = -g
     return pos + vel * dt + 0.5 * gvec * dt * dt, vel + gvec * dt
+
+
+def extrapolate_held(
+    pos: torch.Tensor, vel: torch.Tensor, acc: torch.Tensor, dt: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """State ``dt`` seconds later while the block is still IN THE HAND, moving with the hand's acceleration.
+
+    After the gripper is told to open, the fingers take a few steps to let go; meanwhile the swing keeps
+    accelerating the block. Predicting from this extrapolated state, instead of the current one, makes the
+    block leave with the speed the prediction used (otherwise throws land long).
+    """
+    return pos + vel * dt + 0.5 * acc * dt * dt, vel + acc * dt
 
 
 def ballistic_landing_xy(
@@ -79,18 +95,22 @@ def release_decision(
     z_target: torch.Tensor | float,
     lead_s: float = 0.0,
     aim_bias: float = 0.0,
+    block_acc: torch.Tensor | None = None,
     g: float = GRAVITY,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Should the gripper open now? Per env.
 
-    ``lead_s`` looks ahead by the time the fingers take to let go, so the block leaves the hand with
-    the state the prediction used. ``aim_bias`` shifts the aim point along the throw direction
-    (positive = deeper into the box; tune it if throws land consistently short or long).
+    ``lead_s`` is the time the fingers take to let go. The block is still held during that time, so the
+    prediction starts from ``extrapolate_held(pos, vel, block_acc, lead_s)`` (``block_acc`` = the held
+    block's current acceleration, e.g. from the velocity change over the last step; zeros if None).
+    ``aim_bias`` shifts the aim point along the throw direction (positive = deeper into the box; tune it
+    if throws land consistently short or long).
 
     Returns ``(release (N,) bool, d_land (N,), d_box (N,))``; ``d_land`` is NaN where there is no
     valid landing.
     """
-    pos, vel = advance_ballistic(block_pos, block_vel, lead_s, g) if lead_s > 0.0 else (block_pos, block_vel)
+    acc = torch.zeros_like(block_vel) if block_acc is None else block_acc
+    pos, vel = extrapolate_held(block_pos, block_vel, acc, lead_s) if lead_s > 0.0 else (block_pos, block_vel)
     land_xy, _, valid = ballistic_landing_xy(pos, vel, z_target, g)
     d_land, d_box = throw_progress(land_xy, base_xy, box_xy)
     release = valid & (d_land >= d_box + aim_bias)

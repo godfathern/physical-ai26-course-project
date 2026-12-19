@@ -13,7 +13,9 @@ which is moved to about 0.97 m from the robot base (the course box is 0.54 m awa
 
 How it throws: after the lift, the arm moves to a wind-up pose (raised over its base, pointed at the box)
 and swings forward in one vertical plane. During the swing it predicts, every step, where the held block
-would land if released now, and opens the gripper when that point reaches the box.
+would land if the gripper started opening now, and opens it when that point reaches the box. The
+prediction includes the few steps the fingers take to let go, during which the swing keeps speeding the
+block up (`G10_THROW_LEAD_S`).
 
 **Not tested in Isaac Sim yet.** The swing was designed with the Franka's kinematics only. Do step 1
 before recording anything.
@@ -41,12 +43,26 @@ predicted landing 0.972 m vs box 0.970 m; landed 0.985 m (box 0.970 m, IN)
 | `fallback (prediction never reached the box)` | The swing is too slow: `export G10_THROW_SWING_S=0.45` |
 | Lands near the box but bounces out | Lower the speed: `G10_THROW_SWING_S=0.65`, or try `G10_THROW_AIM_BIAS=-0.03` |
 | Block drops before the swing | The grip slips: look at the wind-up in noVNC (run without `--headless`) |
-| Released late every time | Increase the gripper look-ahead: `export G10_THROW_LEAD_S=0.05` |
+| Released at the right prediction but still lands long | The fingers take longer to open: `export G10_THROW_LEAD_S=0.12` (shorter throws); lands short: `0.05` |
 
 Target: at least about half of the episodes with all 3 blocks in the box. The episode stops early when a
 block misses, so failed tries are short.
 
-To watch it, open noVNC (port 6080) and run the same command without `--headless`.
+To watch it, open noVNC (port 6080) and run the same command without `--headless`. Add `--step_hz 15`
+to see the swing in slow motion (the physics is the same).
+
+To calibrate from data, also save a per-step trace and the log, then send both:
+
+```bash
+export G10_THROW_TRACE=outputs/throw_trace.jsonl
+python scripts/datagen/generate.py --task HCIS-ToyBlocksThrow-SingleArm-v0 \
+  --num_demos 3 --num_envs 1 --device cuda --enable_cameras --headless 2>&1 | tee outputs/throw_debug.log
+grep -E "\[throw\]|Data Usage|fell off" outputs/throw_debug.log
+```
+
+The trace has one JSON line per swing and flight step for env 0: block position, velocity and
+acceleration, the predicted landing distance, and whether the gripper has been told to open. Delete
+the file between runs (lines are appended).
 
 ## 2. Record demos
 
