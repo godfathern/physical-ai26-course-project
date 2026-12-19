@@ -439,3 +439,20 @@ def test_a_grasp_that_holds_the_block_goes_on_to_the_lift(throw_sm) -> None:
     env.scene["robot"].data.joint_pos[:, 7:9] = 0.016  # fingers stopped by the block
     _run(sm, env, throw_sm.PHASE_DURATIONS[throw_sm.PH_GRASP])
     assert sm._event == throw_sm.PH_LIFT and sm._grasp_retries == 0
+
+
+@pytest.mark.parametrize("object_idx, expect_release", [(0, True), (1, False)])
+def test_per_block_aim_correction(throw_sm, object_idx, expect_release) -> None:
+    """A throw predicted to land 2 cm past the box centre is good for green (no correction) but too short
+    for blue, which lands short in practice and is aimed AIM_BIAS_PER_OBJECT['blue_block'] deeper."""
+    assert throw_sm.AIM_BIAS_PER_OBJECT["blue_block"] > 0.02
+    env = _env(1)
+    sm = _sm(throw_sm, env, object_idx * throw_sm.PHASES_PER_OBJECT + throw_sm.PH_SWING)
+    sm._current_object_idx = object_idx
+    sm._released = torch.zeros(1, dtype=torch.bool)
+    name = ("green_block", "blue_block")[object_idx]
+    # From 1.55 m to the landing height (box bottom + 5 cm) takes 0.4815 s; with the 2-step look-ahead the
+    # block travels vy * (0.0333 + 0.4815) = 0.99 m: 2 cm past the box at 0.97 m.
+    env.scene[name].data.root_lin_vel_w = torch.tensor([[0.0, 0.99 / (2 / 60 + 0.4815), 0.0]])
+    out = _run(sm, env, 6)
+    assert (float(out[-1][0, 7]) == 1.0) is expect_release

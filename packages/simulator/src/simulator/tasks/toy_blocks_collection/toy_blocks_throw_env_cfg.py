@@ -10,17 +10,22 @@ Same scene, robot, cameras, blocks, block randomization, lighting and success ch
    Fits on the table: the table (table_0000) is 1.23 m across, centred at (3.3, 1.1); the box footprint
    here spans world x 3.20-3.41, y 1.17-1.46, at most 0.38 m from the table centre, and leaves 0.17 m
    between the box and the nearest block start position.
-2. The instruction says "throw" instead of "pick up ... and place".
+2. The box weighs THROW_BOX_MASS (2 kg) instead of 0.1 kg. At 0.1 kg a block landing near its far wall
+   shoved it 2-4 cm, and the next throw missed the moved box (Brev, round 3, 2026-12-20). A real storage
+   box on a table does not slide when a toy drops into it.
+3. The instruction says "throw" instead of "pick up ... and place".
 
 The scripted thrower is ``simulator/datagen/state_machine/toy_blocks_throw.py``.
 """
 
+from isaaclab.sim.schemas import MassPropertiesCfg
 from isaaclab.utils import configclass
 
 from .toy_blocks_collection_env_cfg import ToyBlocksCollectionEnvCfg
 
 # World x, y, z of the box root (z = the course value: the box bottom resting on the table top).
 THROW_BOX_POS: tuple[float, float, float] = (3.3, 1.32, 0.36348)
+THROW_BOX_MASS: float = 2.0  # kg
 
 
 @configclass
@@ -31,3 +36,6 @@ class ToyBlocksThrowEnvCfg(ToyBlocksCollectionEnvCfg):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.scene.storage_box.init_state.pos = THROW_BOX_POS
+        self.scene.storage_box.spawn = self.scene.storage_box.spawn.replace(
+            mass_props=MassPropertiesCfg(mass=THROW_BOX_MASS)
+        )

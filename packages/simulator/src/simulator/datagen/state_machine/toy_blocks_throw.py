@@ -95,6 +95,10 @@ EMPTY_GRIPPER_M = 0.005  # each finger closer than this to 0 = closed on nothing
 RETRY_HOVER_STEP = 150  # a retry re-enters the hover phase here (100 of its 250 steps left)
 AIM_BIAS = float(os.environ.get("G10_THROW_AIM_BIAS", "0.0"))
 TRACE_PATH = os.environ.get("G10_THROW_TRACE", "")
+# Per-block aim correction (m, added to AIM_BIAS), measured on Brev in round 3 (25 throws): with no
+# correction the green bridge landed at the box centre (0.97 m) but the blue cylinder ~0.07 m and the red
+# triangle ~0.06 m short, still inside the box (it spans ~0.82-1.11 m) but close to the near wall.
+AIM_BIAS_PER_OBJECT: dict[str, float] = {"green_block": 0.0, "blue_block": 0.05, "red_block": 0.04}
 LAND_Z_ABOVE_BOX = 0.05  # predicted landing height: 5 cm above the box bottom (inside its 11 cm walls)
 MIN_SWING_STEPS_BEFORE_RELEASE = 3
 
@@ -278,7 +282,7 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
             box_pos[:, :2],
             box_pos[:, 2] + LAND_Z_ABOVE_BOX,
             lead_s=RELEASE_LEAD_S,
-            aim_bias=AIM_BIAS,
+            aim_bias=AIM_BIAS + AIM_BIAS_PER_OBJECT.get(obj_name, 0.0),
             block_acc=acc,
         )
         last_step = self._step_count >= self._events_dt[self._event] - 1
