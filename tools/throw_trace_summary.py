@@ -4,7 +4,7 @@ For every throw it reports, phase by phase, where the block was and whether it w
 failed throw can be traced to the step where it went wrong:
 
     grasp   fingers at the end of the grasp phase (0.04 = open, ~0.0 = closed on nothing)
-    lift    block height gain during the lift (about +0.4 m when held)
+    lift    block height gain during the lift, and whether the fingers are closed on it
     windup  block height at the end of the wind-up (about 1.4-1.6 m world when held overhead)
     swing   peak block speed, release step, predicted vs box distance
     flight  where the block came to rest, and its distance from the robot base along the throw
@@ -43,7 +43,10 @@ def summarize(rows: list[dict]) -> list[str]:
         if ph.get("lift"):
             first, last = ph["lift"][0], ph["lift"][-1]
             gain = last["pos"][2] - first["pos"][2]
-            held = "HELD" if gain > 0.2 else "NOT LIFTED (grasp missed or slipped)"
+            fingers = last.get("fingers")
+            # Fingers closed on the block stay apart by its width (~1.5 cm each); closed on nothing: ~0.
+            in_hand = min(fingers) > 0.005 if fingers else gain > 0.05
+            held = "HELD" if in_hand and gain > 0.05 else "NOT IN HAND (grasp missed or slipped)"
             out.append(
                 f"  lift  : block z {first['pos'][2]:.3f} -> {last['pos'][2]:.3f} ({gain:+.3f} m) {held}"
                 f" | hand z {last.get('hand', [0, 0, float('nan')])[2]:.3f}"

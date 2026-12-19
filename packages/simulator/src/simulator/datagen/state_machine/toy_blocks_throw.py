@@ -11,8 +11,9 @@ Per block (9 phases, 60 Hz steps):
     3 lift       100  IK, lift 0.4 m                             (course pick, unchanged)
     4 wind-up    150  joint space, smooth move to the wind-up pose: arm raised over the base, pointed at the box
     5 settle      20  hold the wind-up pose (let the arm and the block stop swaying)
-    6 swing       45  joint space, overhand swing towards the box; the gripper opens at the release moment
-    7 flight      90  hold the follow-through pose, gripper open, watch the block land; judge it
+    6 swing       45  joint space, overhand swing towards the box; the gripper opens at the release moment,
+                      and the arm stops once the fingers have had time to open (RELEASE_LEAD_S)
+    7 flight      90  hold that stopped pose, gripper open, watch the block land; judge it
     8 return     120  joint space, smooth move back to the rest pose
 
 The swing (phases 4-6) is a straight line in joint space, from WINDUP to FOLLOW for joints 2, 4 and 6, with
@@ -27,6 +28,13 @@ block's real position, velocity and acceleration, look ahead by the time the fin
 still being accelerated by the swing meanwhile), predict its ballistic landing point from there, and open the
 gripper as soon as that point reaches the box. So the release adapts to however fast the arm really moved. If it never reaches the
 box, the gripper opens at the end of the swing anyway (that throw will fall short; the log says "fallback").
+
+Why the arm stops after the release: during the swing the hand travels on a curve that falls away at only
+~5 m/s^2, slower than the released block falls (9.8 m/s^2). Swinging on, the hand stayed under the block and
+carried it for ~0.5 s, and the block slid off the fingers sideways (Brev trace, 2026-12-19: landed 0.98 m
+out, right distance, but 0.23 m to the side of the box). Stopped, the hand lets the block fly away from it.
+The fingers open across the throw plane, which is the clean exit: the block leaves through the gripper's
+open side, not through a finger.
 
 After each throw, a block that did not land in the box marks that env as failed; when every env has failed,
 the episode ends early, so failed attempts cost less collection time.
@@ -104,6 +112,8 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         self._failed: torch.Tensor | None = None  # (num_envs,) bool, a block missed the box this episode
         self._release_note: str = ""
         self._prev_block_vel: torch.Tensor | None = None  # (num_envs, 3), for the held block's acceleration
+        self._release_s: torch.Tensor | None = None  # (num_envs,) swing progress at release (inf = not yet)
+        self._stop_pose: torch.Tensor | None = None  # (num_envs, 7) where the arm stops after the release
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -136,6 +146,8 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
                 self._released = torch.zeros(n, dtype=torch.bool, device=device)
                 self._release_note = ""
                 self._prev_block_vel = None
+                self._release_s = None
+                self._stop_pose = None
                 self._throw_count += 1
             s = smoothstep(self._step_count / max(self._events_dt[self._event] - 1, 1)).to(device)
             windup = self._planar_pose(WINDUP_J246, n, device)
@@ -147,7 +159,7 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         elif phase == PH_SWING:
             target, gripper = self._swing_step(env, obj_name, n, device)
         elif phase == PH_FLIGHT:
-            target = self._planar_pose(FOLLOW_J246, n, device)
+            target = self._stop_pose if self._stop_pose is not None else self._planar_pose(FOLLOW_J246, n, device)
             gripper = open_
             block = env.scene[obj_name].data
             self._trace("flight", obj_name, block.root_pos_w[0], block.root_lin_vel_w[0])
@@ -224,7 +236,8 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         s = min(self._step_count / swing_steps, 1.0)
         windup = self._planar_pose(WINDUP_J246, n, device)
         follow = self._planar_pose(FOLLOW_J246, n, device)
-        target = windup + (follow - windup) * s
+        if self._release_s is None or self._release_s.shape[0] != n:
+            self._release_s = torch.full((n,), math.inf, device=device)
 
         block = env.scene[obj_name]
         box_pos = env.scene[base._STORAGE_BOX_NAME].data.root_pos_w
@@ -256,6 +269,12 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
                 f"predicted landing {float(d_land[0]):.3f} m vs box {float(d_box[0]):.3f} m"
             )
         self._released = self._released | release
+        self._release_s = torch.where(newly, torch.full_like(self._release_s, s), self._release_s)
+        # Keep swinging while the fingers open (the release prediction assumed it), then stop the arm.
+        lead_frac = RELEASE_LEAD_S / dt / swing_steps
+        s_env = torch.clamp(self._release_s + lead_frac, max=s)
+        target = windup + (follow - windup) * s_env.unsqueeze(-1)
+        self._stop_pose = target.clone()
         self._trace(
             "swing", obj_name, block.data.root_pos_w[0], vel[0], acc[0],
             d_land=float(d_land[0]), d_box=float(d_box[0]), released=bool(self._released[0]),
@@ -307,10 +326,12 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         extra = {"hand": [round(float(x), 4) for x in self._ee_pos_w(robot)[0]]} if hasattr(robot.data, "body_pos_w") else {}
         if fingers:
             extra["fingers"] = [round(float(robot.data.joint_pos[0, i]), 4) for i in fingers]
-        # Pick phases come before the wind-up that counts the throw, so label them with the coming throw.
+        # The wind-up's first step counts the throw after this row is written; the pick phases come before
+        # it. Label both with the coming throw.
+        coming = phase < PH_WINDUP or (phase == PH_WINDUP and self._step_count == 0)
         self._trace(
             PHASE_NAMES[phase], obj_name, block.root_pos_w[0], block.root_lin_vel_w[0],
-            throw=self._throw_count + (1 if phase < PH_WINDUP else 0), **extra,
+            throw=self._throw_count + (1 if coming else 0), **extra,
         )
 
     def _trace(self, phase: str, obj_name: str, pos, vel, acc=None, **extra) -> None:

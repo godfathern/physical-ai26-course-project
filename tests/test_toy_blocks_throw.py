@@ -322,10 +322,23 @@ def test_gripper_opens_when_the_block_would_land_in_the_box_else_at_the_end(thro
     assert grip0[:10] == [-1.0] * 10 and grip0[10:] == [1.0] * (len(swing) - 10)  # opens at step 10, stays open
     assert grip1[:-1] == [-1.0] * (len(swing) - 1) and grip1[-1] == 1.0  # fallback on the last swing step
     assert "predicted" in sm._release_note and "swing step 10/" in sm._release_note
-    # The swing target runs from the wind-up pose to the follow-through pose.
+    # The swing target runs from the wind-up pose towards the follow-through pose...
     w, f = throw_sm.WINDUP_J246, throw_sm.FOLLOW_J246
     assert float(swing[0][0, 1]) == pytest.approx(w[0], abs=1e-6)
-    assert float(swing[-1][0, 1]) == pytest.approx(f[0], abs=1e-6)
+    assert float(swing[-1][1, 1]) == pytest.approx(f[0], abs=1e-6)  # env 1 swung all the way
+    # ...but env 0 stops once the fingers have had RELEASE_LEAD_S to open (5 steps after step 10), so the
+    # hand cannot stay under the falling block.
+    swing_steps = round(throw_sm.SWING_S * 60)
+    lead_steps = round(throw_sm.RELEASE_LEAD_S * 60)
+    stop = 10 + lead_steps
+    j2 = [float(a[0, 1]) for a in swing]
+    assert j2[stop] == pytest.approx(w[0] + (f[0] - w[0]) * stop / swing_steps, abs=1e-5)
+    assert j2[stop:] == pytest.approx([j2[stop]] * (len(j2) - stop), abs=1e-6)
+    assert j2[stop - 1] < j2[stop]  # still swinging while the fingers open
+    # The flight phase holds the stopped pose.
+    flight = sm.get_action(env)
+    assert flight[0, :7].tolist() == pytest.approx(swing[-1][0, :7].tolist(), abs=1e-6)
+    assert float(flight[0, 7]) == 1.0
 
 
 def test_a_miss_marks_the_env_and_all_misses_end_the_episode(throw_sm, capsys) -> None:
@@ -371,6 +384,7 @@ def test_trace_file_records_each_swing_and_flight_step(throw_sm, tmp_path, monke
     phases = [r["phase"] for r in rows]
     assert phases.count("swing") == d[throw_sm.PH_SWING] and phases.count("flight") == d[throw_sm.PH_FLIGHT]
     assert phases.count("windup") == d[throw_sm.PH_WINDUP] and phases.count("settle") == d[throw_sm.PH_SETTLE]
+    assert {r["throw"] for r in rows} == {1}  # the wind-up's first row too (it counts the throw)
     first_swing = next(r for r in rows if r["phase"] == "swing")
     assert first_swing["throw"] == 1 and first_swing["block"] == "green_block"
     assert "acc" in first_swing and "d_land" in first_swing
