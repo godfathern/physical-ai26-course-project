@@ -55,14 +55,22 @@ To calibrate from data, also save a per-step trace and the log, then send both:
 
 ```bash
 export G10_THROW_TRACE=outputs/throw_trace.jsonl
-python scripts/datagen/generate.py --task HCIS-ToyBlocksThrow-SingleArm-v0 \
+python -u scripts/datagen/generate.py --task HCIS-ToyBlocksThrow-SingleArm-v0 \
   --num_demos 3 --num_envs 1 --device cuda --enable_cameras --headless 2>&1 | tee outputs/throw_debug.log
 grep -E "\[throw\]|Data Usage|fell off" outputs/throw_debug.log
 ```
 
-The trace has one JSON line per swing and flight step for env 0: block position, velocity and
-acceleration, the predicted landing distance, and whether the gripper has been told to open. Delete
-the file between runs (lines are appended).
+The trace has one JSON line per step of every phase for env 0: block position and velocity, the hand
+position and finger opening (pick, wind-up, return), the block's acceleration and predicted landing
+(swing), and whether the gripper has been told to open. Delete the file between runs (lines are
+appended). Summarize it per throw, phase by phase:
+
+```bash
+python tools/throw_trace_summary.py outputs/throw_trace.jsonl
+```
+
+Run Python with `-u` when piping to `tee`: otherwise its printed lines (`[throw]`, `Data Usage`) stay in
+a buffer that Isaac Sim's hard exit discards, and the log has none of them.
 
 ## 2. Record demos
 

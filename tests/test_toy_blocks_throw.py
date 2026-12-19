@@ -370,6 +370,16 @@ def test_trace_file_records_each_swing_and_flight_step(throw_sm, tmp_path, monke
     rows = [json.loads(line) for line in trace.read_text().splitlines()]
     phases = [r["phase"] for r in rows]
     assert phases.count("swing") == d[throw_sm.PH_SWING] and phases.count("flight") == d[throw_sm.PH_FLIGHT]
-    first = rows[0]
-    assert first["throw"] == 1 and first["block"] == "green_block" and "acc" in first and "d_land" in first
-    assert rows[-1]["released"] if rows[-1]["phase"] == "swing" else rows[d[throw_sm.PH_SWING] - 1]["released"]
+    assert phases.count("windup") == d[throw_sm.PH_WINDUP] and phases.count("settle") == d[throw_sm.PH_SETTLE]
+    first_swing = next(r for r in rows if r["phase"] == "swing")
+    assert first_swing["throw"] == 1 and first_swing["block"] == "green_block"
+    assert "acc" in first_swing and "d_land" in first_swing
+    assert [r for r in rows if r["phase"] == "swing"][-1]["released"]  # fallback release at the latest
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("throw_trace_summary", ROOT / "tools" / "throw_trace_summary.py")
+    summary = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(summary)
+    text = "\n".join(summary.summarize(rows))
+    assert "throw 1 (green_block)" in text and "never released" not in text and "came to rest" in text

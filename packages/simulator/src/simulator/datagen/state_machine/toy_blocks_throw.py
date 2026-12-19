@@ -83,6 +83,7 @@ MIN_SWING_STEPS_BEFORE_RELEASE = 3
 ) = range(9)
 PHASE_DURATIONS = (250, 100, 30, 100, 150, 20, 45, 90, 120)
 PHASES_PER_OBJECT = len(PHASE_DURATIONS)
+PHASE_NAMES = ("hover", "approach", "grasp", "lift", "windup", "settle", "swing", "flight", "return")
 
 
 class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
@@ -118,6 +119,9 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
             self._initial_ee_pos_w = self._ee_pos_w(robot).clone()
         if self._failed is None or self._failed.shape[0] != n:
             self._failed = torch.zeros(n, dtype=torch.bool, device=device)
+
+        if phase not in (PH_SWING, PH_FLIGHT):  # those two log richer rows themselves
+            self._trace_pose(env, obj_name, phase)
 
         if phase <= PH_LIFT:
             return self._pick_action(env, phase, obj_name)
@@ -291,6 +295,23 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _trace_pose(self, env, obj_name: str, phase: int) -> None:
+        """Trace row for the pick / wind-up / return phases: block, hand (panda_hand) and finger opening."""
+        if not TRACE_PATH:
+            return
+        robot = env.scene["robot"]
+        block = env.scene[obj_name].data
+        names = list(getattr(robot.data, "joint_names", []) or [])
+        fingers = [i for i, nm in enumerate(names) if "finger" in nm]
+        extra = {"hand": [round(float(x), 4) for x in self._ee_pos_w(robot)[0]]} if hasattr(robot.data, "body_pos_w") else {}
+        if fingers:
+            extra["fingers"] = [round(float(robot.data.joint_pos[0, i]), 4) for i in fingers]
+        # Pick phases come before the wind-up that counts the throw, so label them with the coming throw.
+        self._trace(
+            PHASE_NAMES[phase], obj_name, block.root_pos_w[0], block.root_lin_vel_w[0],
+            throw=self._throw_count + (1 if phase < PH_WINDUP else 0), **extra,
+        )
 
     def _trace(self, phase: str, obj_name: str, pos, vel, acc=None, **extra) -> None:
         """Append one JSON line for env 0 to G10_THROW_TRACE (no-op when the variable is unset)."""
