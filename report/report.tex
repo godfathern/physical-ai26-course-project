@@ -1,0 +1,403 @@
+% =============================================================================
+%  Physical AI (TAICA) Course Project Report -- Group 10, Toy Blocks Collection
+%  Build:   cd report && latexmk -pdf report.tex
+%  Output:  rename to <group-id>_cp_report.pdf before uploading to E3 (deadline 12/22)
+%
+%  HOW TO CONTRIBUTE
+%  - Put your figures / tables / text notes in report/materials/ (see materials/README.md).
+%    Harry integrates them into this file. You do not need to edit LaTeX yourself.
+%  - Every place that still needs input is marked \todo{...} (shows in red in the PDF)
+%    or with a "% NEED:" comment that says exactly what is required and from whom.
+%  - Rules from the spec (Sec. 6.3): single English PDF, <= 15 pages INCLUDING
+%    references and appendices, sections in the exact order below.
+%  - Every number must match docs/G10_resources.md and the final result tables.
+% =============================================================================
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{float}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\graphicspath{{materials/figures/}}
+\setlist{nosep,leftmargin=*}
+
+% ---- helpers ---------------------------------------------------------------
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO:} #1\textbf{]}}}
+% Placeholder box used until the real figure is in materials/figures/.
+% Replace \figplaceholder{...} with \includegraphics[width=\linewidth]{file}.
+\newcommand{\figplaceholder}[1]{%
+  \fbox{\parbox[c][3.2cm][c]{0.9\linewidth}{\centering\textcolor{red}{Figure placeholder:}\\ #1}}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\textbf{Robot Learning from Evaluation Feedback:\\Toy Blocks Collection}\\[2pt]
+\large Physical AI (TAICA), Fall 2026 --- Course Project Report (Entry Level)}
+% NEED: full English names + student IDs of all members (Niccole to confirm the list).
+\author{Group 10\\[2pt]
+\small Ming-Han Wang (315553053), \todo{other members: name (student ID)}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% =============================================================================
+\section{Task Description}
+% =============================================================================
+% OWNER: Harry
+\subsection{Task}
+
+We work on \textbf{Toy Blocks Collection} (\code{HCIS-ToyBlocksCollection-SingleArm-v0}), one of
+the three predefined Entry Level pick-and-place tasks in the simulated NYCU AI \& Interaction
+Specialty Classroom, built on NVIDIA Isaac Sim~\cite{isaacsim} and Isaac Lab~\cite{isaaclab}.
+A single Franka Panda arm must pick up three blocks of different shapes --- a green bridge
+(\code{green\_block}), a blue cylinder (\code{blue\_block}) and a red triangle
+(\code{red\_block}) --- and place all of them into a fixed storage box.
+
+\paragraph{Observations and actions.}
+Following the default rollout contract, the policy receives the 9-D joint state
+(seven arm joints in rad, two finger joints in m), RGB images ($480\times640$) from a fixed
+front camera and a wrist camera, and the task text. It outputs an 8-D action: seven absolute
+joint-position targets and one gripper command ($<0$ closes, $\geq 0$ opens). Data are
+recorded at 60\,fps.
+
+\paragraph{Success criterion.}
+An episode succeeds when every block lies inside the storage-box footprint
+($0.296\times0.209$\,m) shrunk by 1\,cm per side, and 0--11\,cm above the box bottom.
+A rollout episode is limited to 60\,s, the longest of the three tasks.
+
+\paragraph{Randomization.}
+At every reset the environment shifts the block positions by a few centimetres, changes the
+intensity and colour temperature of the scene light, and words the task text either by object
+name (``pick up the bridge, the cylinder and the triangle \ldots'') or by colour (``pick up the
+green object, the blue object and the red object \ldots''). Object rotations and colours never
+change.
+
+\paragraph{Why it is hard.}
+The task is long-horizon: three consecutive pick-and-place sub-tasks within one episode, so
+the policy must infer from images alone which block to handle next, and a single failed grasp
+usually cannot be recovered in time. The private leaderboard evaluates unseen scenarios,
+so generalization beyond the demonstrated block positions matters as much as the official
+evaluation score.
+% NEED (Ethan, optional): one sentence on the private-test statement in the TA docs.
+
+\subsection{Related Work}
+% Spec Sec. 6.3 fixes the section order, so related work is kept inside Section 1.
+% Keep this subsection to ~0.5 page.
+
+\paragraph{Visuomotor imitation learning.}
+Behaviour cloning learns a mapping from observations to actions from demonstrations.
+ACT~\cite{act} predicts a \emph{chunk} of future actions with a transformer and a CVAE latent,
+which shortens the effective decision horizon and reduces compounding errors; Diffusion
+Policy~\cite{diffusionpolicy} instead generates action sequences by iterative denoising,
+which can represent multi-modal demonstrations. Both are available in LeRobot~\cite{lerobot},
+which we use for training and deployment.
+
+\paragraph{Distribution shift in imitation learning.}
+A cloned policy is trained on states visited by the demonstrator but tested on states induced by
+its own actions; small errors drive it into unseen states where errors compound.
+DAgger~\cite{dagger} addresses this by iteratively collecting expert labels on the learner's
+own state distribution. Our setting shows a related, simpler form of shift: the \emph{initial}
+conditions of the evaluation (block positions, lighting, instruction wording) differ from
+those of the default collection, so the policy is evaluated outside its training distribution
+from the first frame.
+
+\paragraph{Data quality and coverage.}
+Belkhale et al.~\cite{dataquality} show that the diversity and consistency of demonstrations
+strongly affect imitation performance. F-ACIL~\cite{facil} factorizes robot data into object,
+action and environment factors and collects data factor by factor, and the STAR-Gen
+taxonomy~\cite{stargen} organizes the conditions under which manipulation policies should
+generalize. Following the course framework, we verify our datasets along three STAR-Gen axes
+--- object poses (VB-POSE), lighting (V-AUG) and object references by colour (S-PROP) ---
+with an OWL ontology, SHACL constraints and SPARQL queries over an RDF store, and use the
+resulting coverage reports to decide what to collect next.
+% NEED (Harry): check whether to add 1 more citation on dataset curation (e.g. DataMIL) if space allows.
+
+% =============================================================================
+\section{Data Collection}
+% =============================================================================
+% OWNER: Harry (facts from Ethan's notes/01_coverage_gap.md, docs/G10_resources.md, git log)
+
+\subsection{Collection Methods and Datasets}
+
+All demonstrations were collected in simulation with the repository's LeRobot recorder
+(\code{--use\_lerobot\_recorder}, LeRobot v3 format), which stores the per-episode factor
+values (initial object positions, lighting, object colours, task text) used for verification.
+Only successful attempts are saved. We used two collection methods:
+
+\begin{itemize}
+  \item \textbf{Course state machine} (\code{scripts/datagen/generate.py}): the provided
+        scripted policy, which moves through hover, approach, grasp, lift, move, lower and release
+        phases for each block in the fixed order green $\rightarrow$ blue $\rightarrow$ red.
+  \item \textbf{Self-implemented collector} (\code{toy\_blocks\_collection\_wide.py}): the course
+        state machine with two changes, to make the demonstrations less identical.
+        (i) For the first 100 steps of each ``move above object'' phase, the hover target is offset
+        horizontally by up to 2.5\,cm, then corrected, so the data contain recoveries from being
+        off-target. (ii) Hover and lift heights are drawn per episode from
+        $\mathcal{U}(0.27,0.33)$\,m and $\mathcal{U}(0.37,0.43)$\,m instead of fixed 0.30 and 0.40\,m.
+        The recorded actions are exactly what the controller executed, so every action chunk is a
+        smooth trajectory.
+\end{itemize}
+Keyboard teleoperation was not used.
+% NEED (anyone who tried teleop): if any teleop episodes exist, report them here.
+
+\paragraph{Environment configurations.}
+Besides the course default configuration, we registered two variants:
+\code{-EvalAligned-v0}, whose block positions, jitter, light ranges and reference-form weights
+are copied from the official evaluation file, and \code{-Wide-v0}, which samples each block
+uniformly over a much wider region ($x\in[3.22,3.53]$, $y\in[0.69,0.97]$\,m) with wider lighting.
+The evaluation files in \code{eval/} were never modified.
+
+\begin{table}[h]
+\centering\small
+\caption{Datasets collected for Toy Blocks Collection (all public on Hugging Face; commit hashes in Section~\ref{sec:resources}).}
+\label{tab:datasets}
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+Dataset & Environment & Episodes & Frames & Method \\
+\midrule
+\code{toy\_v1}          & default             & 54  & 130{,}950 & course state machine \\
+\code{toy\_aligned\_v1} & EvalAligned         & 60  & 145{,}500 & course state machine \\
+\code{toy\_merged\_v2}  & default + aligned    & 114 & 276{,}450 & (merge) \\
+\code{toy\_wide\_all}   & Wide                & 43  & 104{,}275 & self-implemented collector \\
+\code{toy\_mw\_v1}      & merged + 43 wide    & 157 & 380{,}725 & (merge) \\
+\code{toy\_mw\_v2}      & merged + 185 wide   & 299 & 725{,}075 & (merge) \\
+\bottomrule
+\end{tabular}
+\end{table}
+% The selected final checkpoint and its training dataset still need confirmation.
+
+\paragraph{Collection sequence.}
+We began with \code{toy\_v1} using the course default setup. After comparing its start
+positions with the official evaluation area, we collected \code{toy\_aligned\_v1} over the
+evaluation ranges. We combined these two sets as \code{toy\_merged\_v2} (114 episodes),
+then recorded 43 wide-layout demonstrations in \code{toy\_wide\_all}. Adding those wide
+episodes to the merged set gave \code{toy\_mw\_v1} (157 episodes). Four later wide
+collection runs added 142 more demonstrations, giving \code{toy\_mw\_v2} (299 episodes).
+The merged datasets reuse the recorded episodes; they are not additional demonstrations.
+
+\paragraph{Proportion per method.}
+The \code{toy\_merged\_v2} dataset contains 114 course state-machine episodes (100\%).
+The wider \code{toy\_mw\_v2} dataset contains the same 114 course episodes (38.1\%) and
+185 episodes from our wide collector (61.9\%); neither contains keyboard demonstrations.
+The checkpoint that scored 18/20 on the official test was trained on
+\code{toy\_merged\_v2}; the newer candidates were trained on \code{toy\_mw\_v2}.
+
+\subsection{Why the Default Collection Was Changed}
+
+Comparing the task configuration with the evaluation file showed that the default collection
+does not cover the graded conditions (Table~\ref{tab:gap}). For two of the three blocks the
+collection area and the graded area do not intersect at all, and lighting and instruction
+wording are also narrower than in evaluation. This motivated the EvalAligned dataset (collect
+where we are graded) and later the Wide dataset (collect beyond the graded area, for the
+unseen layouts of the private test).
+
+\begin{table}[h]
+\centering\small
+\caption{Collection vs.\ evaluation ranges of the default configuration (env-local frame, metres).}
+\label{tab:gap}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Factor & Default collection & Official evaluation & Overlap \\
+\midrule
+green\_block $(x\times y)$ & $[3.20,3.30]\times[0.90,1.00]$ & $[3.42,3.48]\times[0.79,0.85]$ & 0\% \\
+blue\_block  $(x\times y)$ & $[3.35,3.45]\times[0.75,0.85]$ & $[3.30,3.36]\times[0.79,0.85]$ & 17\% \\
+red\_block   $(x\times y)$ & $[3.45,3.55]\times[0.85,0.95]$ & $[3.36,3.42]\times[0.69,0.75]$ & 0\% \\
+Light intensity            & 4500--5500 & 2500--8000 & --- \\
+Colour temperature (K)     & 5300--5900 & 3000--6500 & --- \\
+Reference form (name / colour) & 0.99 / 0.01 & 0.5 / 0.5 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data Visualization}
+% Spec: "Provide visualizations of the collected data using the provided tool" (LeRobot dataset visualizer).
+Figure~\ref{fig:viz} shows the first and last frames of a recorded demonstration
+from both cameras. The visualizer also plots the recorded actions and joint states
+over the same episode (Figure~\ref{fig:viz-curves}).
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.48\linewidth}
+  \includegraphics[width=\linewidth]{viz_front_start.png}
+  \caption{Front camera, start.}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.48\linewidth}
+  \includegraphics[width=\linewidth]{viz_front_end.png}
+  \caption{Front camera, end.}
+\end{subfigure}\\[4pt]
+\begin{subfigure}[t]{0.48\linewidth}
+  \includegraphics[width=\linewidth]{viz_wrist_start.png}
+  \caption{Wrist camera, start.}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.48\linewidth}
+  \includegraphics[width=\linewidth]{viz_wrist_end.png}
+  \caption{Wrist camera, end.}
+\end{subfigure}
+\caption{First and last frames of episode 0 in \code{ethan0912/G10\_toy\_merged\_v2}, viewed with the LeRobot dataset visualizer.}
+\label{fig:viz}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.94\linewidth]{viz_state_action.png}
+\caption{Recorded action and joint-state trajectories for the same episode. The left plot shows action dimensions 0--5; the right plot shows action dimensions 6--7 and the first four observed joint positions.}
+\label{fig:viz-curves}
+\end{figure}
+
+% =============================================================================
+\section{Policy Training}
+% =============================================================================
+% OWNER: Ethan (draft by 12/17; numbers final after 12/18).
+% Starting point: docs/report_s3_policy_training.md (written for Diffusion as primary model --
+% must be updated: the final model is ACT, 200K steps, n_action_steps = 100).
+%
+% NEED (spec 6.3, item 3):
+%  3.1 Model Architecture -- architecture + key configs (chunk_size, n_action_steps, backbone,
+%      KL weight, latent dim, ...); optional: any modification + motivation.
+%  3.2 Training Procedure -- overall procedure; key hyper-parameters (steps, batch 8, lr,
+%      optimizer, seeds, augmentation); why ACT over Diffusion; how the final checkpoint was
+%      chosen (the rule fixed before looking at results).
+
+\subsection{Model Architecture}
+\todo{Ethan}
+
+\subsection{Training Procedure}
+\todo{Ethan}
+
+% =============================================================================
+\section{Experimental Results}
+% =============================================================================
+% OWNER: Ethan (4.2) + Hatguy (4.1 data verification / coverage / failure analysis).
+% All numbers: environment AFTER the TA 12/14 hotfix only. Older numbers are void.
+
+\subsection{Data Quality Analysis}
+% NEED (Hatguy), spec 6.3 item 4 -- every bullet is graded:
+%  - selected axes + spec values + rationale (graded area spec AND wide-area spec
+%    x 3.22-3.53, y 0.69-0.97)
+%  - verify results per dataset: which requirements are met / violated
+%  - coverage figures (stores/<name>/figures/) -> materials/figures/cov_*.png
+%  - rollout success inside vs outside coverage (store.py compare), e.g. before (toy_v1)
+%    vs after (toy_aligned_v1) pair: each good on its own layout, 0/20 on the other
+%  - is the data sufficient + what changed in the next collection round
+%  - the "coverage gap -> failure" figure (also used on the poster)
+\todo{Hatguy}
+
+\subsection{Quantitative and Qualitative Results}
+% NEED (Ethan):
+%  - training loss curves (wandb) -> materials/figures/loss_*.png, with analysis
+%  - success rate over N rollout trials, N and success criterion stated
+%  - rollout screenshots (success + failure)
+%  - main result table (official eval, default scene, strict 4 s check, unseen lighting,
+%    unseen layout, unseen layout + lighting) and the failure breakdown
+%    (no_contact / touched_none_inside / partial_inside)
+\todo{Ethan}
+
+% =============================================================================
+\section{Discussion}
+% =============================================================================
+Our first two datasets made the effect of the collection setting clear. The model
+trained on default-layout demonstrations succeeded in 15/20 default trials but 0/20
+official trials; the model trained on evaluation-aligned demonstrations scored 0/20
+and 12/20, respectively. After combining the two sets, a 200K-step ACT checkpoint
+reached 18/20 on the official test. These results motivated us to check where
+demonstrations begin before collecting more data. The default and official settings
+also differ in lighting and instruction wording, so this comparison does not isolate
+block position as the only cause of the score change.
+
+The same merged-data checkpoint succeeded in 45/50 held-out lighting trials, but
+0/50 trials in our held-out Layout C. In the 50 Layout C failures, 21 ended with no
+block moved more than 1\,cm, 27 had at least one block moved but none in the box,
+and two had one or two blocks inside. These outcomes show where the policy struggled,
+although final positions alone cannot tell us exactly what went wrong during a grasp.
+We collected wider demonstrations to address the missing layouts; their effect must
+be judged from the new models' rollouts, not from coverage counts alone.
+
+Our demonstrations were scripted and always handled the blocks in the same order.
+This limited the kinds of corrections the policy could learn. Results also varied
+with training seed: two runs using the merged data and the same training settings
+scored 18/20 and 11/20 on the official test. We therefore treat small score
+differences between individual checkpoints cautiously and keep the evaluation
+setting and number of trials alongside each result.
+
+Our next step is to evaluate the \code{toy\_mw\_v2} checkpoints on the same official
+and held-out layouts, with more than one training seed, to see whether the wider
+data helps without reducing success on the official task. If failures still occur
+while grasping or placing a block, we would inspect the rollout videos and collect
+demonstrations that show corrections from those states. We could also vary the
+scripted pickup order, since all current demonstrations use the same sequence.
+% Revisit this interpretation when the final candidate and diagnostic reruns are confirmed.
+
+% =============================================================================
+\section{Work Distribution}
+% =============================================================================
+% NEED (everyone): one line of tasks each. Percentages must sum to 100%.
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l X r@{}}
+\toprule
+Member & Tasks and responsibilities & Contribution \\
+\midrule
+\todo{Ethan}        & \todo{} & \todo{}\,\% \\
+\todo{Phan Tung Bui (Pan)} & \todo{} & \todo{}\,\% \\
+\todo{Niccole}      & \todo{} & \todo{}\,\% \\
+\todo{Hatguy}       & \todo{} & \todo{}\,\% \\
+\todo{David Medina} & \todo{} & \todo{}\,\% \\
+\todo{Alexis}       & \todo{} & \todo{}\,\% \\
+\todo{Fei}          & \todo{} & \todo{}\,\% \\
+Ming-Han Wang       & Report structure and integration; Sections 1, 2, 5--7 & \todo{}\,\% \\
+\midrule
+Total & & 100\,\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{Resources}
+\label{sec:resources}
+% =============================================================================
+% Source of truth: docs/G10_resources.md. Update after the final model is chosen (12/18).
+\begin{itemize}
+  \item \textbf{GitHub repository:} \url{https://github.com/godfathern/physical-ai26-course-project}
+  \item \textbf{Hugging Face datasets} (commit = \code{v3.0} tag):
+  \begin{itemize}
+    \item \code{toy\_v1} (\code{50b2d4a90c88}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_v1}
+    \item \code{toy\_aligned\_v1} (\code{f4d1ac1f6ec5}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_aligned_v1}
+    \item \code{toy\_merged\_v2} (\code{077d8ea226b8}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_merged_v2}
+    \item \code{toy\_wide\_all} (\code{31e1231b4405}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_wide_all}
+    \item \code{toy\_mw\_v1} (\code{3525917b1e10}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_mw_v1}
+    \item \code{toy\_mw\_v2} (\code{8be590e7e709}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_mw_v2}
+  \end{itemize}
+  \item \textbf{Current comparison checkpoint:} \code{act\_toy\_merged\_200k} (\code{f733a187bbdd}):
+        \url{https://huggingface.co/ethan0912/G10_act_toy_merged_200k}
+        \todo{Confirm final selected model and revision.}
+  \item \textbf{Rollout logs and failure labels:} \url{https://huggingface.co/datasets/ethan0912/G10_rollout_logs}
+  \item \textbf{Videos:} \url{https://huggingface.co/datasets/ethan0912/G10_videos}
+\end{itemize}
+
+% =============================================================================
+\begin{thebibliography}{99}
+\small
+\bibitem{isaacsim} NVIDIA. Isaac Sim: Robotics simulation and synthetic data generation. \url{https://developer.nvidia.com/isaac/sim}, 2026.
+\bibitem{isaaclab} M.~Mittal et al. Isaac Lab: A GPU-accelerated simulation framework for multi-modal robot learning. arXiv:2511.04831, 2025.
+\bibitem{lerobot} R.~Cadene et al. LeRobot: State-of-the-art machine learning for real-world robotics in PyTorch. \url{https://github.com/huggingface/lerobot}, 2024.
+\bibitem{act} T.~Z.~Zhao, V.~Kumar, S.~Levine, and C.~Finn. Learning fine-grained bimanual manipulation with low-cost hardware. In \emph{RSS}, 2023.
+\bibitem{diffusionpolicy} C.~Chi et al. Diffusion Policy: Visuomotor policy learning via action diffusion. In \emph{RSS}, 2023.
+\bibitem{dagger} S.~Ross, G.~Gordon, and D.~Bagnell. A reduction of imitation learning and structured prediction to no-regret online learning. In \emph{AISTATS}, 2011.
+\bibitem{dataquality} S.~Belkhale, Y.~Cui, and D.~Sadigh. Data quality in imitation learning. In \emph{NeurIPS}, 2023.
+\bibitem{facil} H.~Wang, W.~Ou, Y.~Zhou, Y.~Liu, and Y.~Xiao. Towards generalizable robotic data flywheel: High-dimensional factorization and composition. arXiv:2603.25583, 2026.
+\bibitem{stargen} J.~Gao, S.~Belkhale, S.~Dasari, A.~Balakrishna, D.~Shah, and D.~Sadigh. A taxonomy for evaluating generalist robot manipulation policies. \emph{IEEE RA-L}, 2026.
+\end{thebibliography}
+
+\end{document}
