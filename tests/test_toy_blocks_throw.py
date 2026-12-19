@@ -102,6 +102,7 @@ def _env(n: int, box_xy=(3.3, 1.32)):
     rows = lambda v: torch.tensor([list(v)] * n, dtype=torch.float32)  # noqa: E731
     robot = types.SimpleNamespace(
         data=types.SimpleNamespace(
+            joint_names=[f"panda_joint{i}" for i in range(1, 8)] + ["panda_finger_joint1", "panda_finger_joint2"],
             joint_pos=rows(REST),
             root_pos_w=rows(ROBOT_POS),
             root_quat_w=rows(ROBOT_QUAT),
@@ -338,15 +339,16 @@ def test_gripper_opens_when_the_block_would_land_in_the_box_else_at_the_end(thro
     w, f = throw_sm.WINDUP_J246, throw_sm.FOLLOW_J246
     assert float(swing[0][0, 1]) == pytest.approx(w[0], abs=1e-6)
     assert float(swing[-1][1, 1]) == pytest.approx(f[0], abs=1e-6)  # env 1 swung all the way
-    # ...but env 0 stops once the fingers have had RELEASE_LEAD_S to open (5 steps after step 10), so the
-    # hand cannot stay under the falling block.
+    # ...but env 0 brakes once the fingers have had RELEASE_LEAD_S to open (2 steps after step 10): its target
+    # jumps BEHIND the arm's measured joints (here the fake arm sits at REST), so the hand cannot catch up
+    # with the block.
     swing_steps = round(throw_sm.SWING_S * 60)
     lead_steps = round(throw_sm.RELEASE_LEAD_S * 60)
     stop = 10 + lead_steps
     j2 = [float(a[0, 1]) for a in swing]
-    assert j2[stop] == pytest.approx(w[0] + (f[0] - w[0]) * stop / swing_steps, abs=1e-5)
-    assert j2[stop:] == pytest.approx([j2[stop]] * (len(j2) - stop), abs=1e-6)
-    assert j2[stop - 1] < j2[stop]  # still swinging while the fingers open
+    assert j2[stop - 1] == pytest.approx(w[0] + (f[0] - w[0]) * (stop - 1) / swing_steps, abs=1e-5)
+    brake_j2 = REST[1] - (f[0] - w[0]) * throw_sm.BRAKE_FRAC
+    assert j2[stop:] == pytest.approx([brake_j2] * (len(j2) - stop), abs=1e-6)
     # The flight phase holds the stopped pose.
     flight = sm.get_action(env)
     assert flight[0, :7].tolist() == pytest.approx(swing[-1][0, :7].tolist(), abs=1e-6)
@@ -409,3 +411,31 @@ def test_trace_file_records_each_swing_and_flight_step(throw_sm, tmp_path, monke
     spec.loader.exec_module(summary)
     text = "\n".join(summary.summarize(rows))
     assert "throw 1 (green_block)" in text and "never released" not in text and "came to rest" in text
+
+
+def test_a_grasp_that_closes_on_nothing_is_retried_from_the_hover(throw_sm, capsys) -> None:
+    env = _env(1)
+    sm = _sm(throw_sm, env, throw_sm.PH_GRASP)
+    sm._pick_action = lambda env, phase, obj: torch.zeros(env.num_envs, 8)  # IK is not under test here
+    sm._initial_ee_pos_w = torch.zeros(1, 3)
+    env.scene["robot"].data.joint_pos[:, 7:9] = 0.0001  # fingers closed on nothing
+    _run(sm, env, throw_sm.PHASE_DURATIONS[throw_sm.PH_GRASP])
+    assert sm._event == throw_sm.PH_HOVER and sm._step_count == throw_sm.RETRY_HOVER_STEP
+    assert sm._initial_ee_pos_w is None and sm._grasp_retries == 1
+    assert "retry 1/2" in capsys.readouterr().out
+
+    # Second miss: retry 2. Third miss: no more retries, the pick goes on (and the throw will miss).
+    for expected_event in (throw_sm.PH_HOVER, throw_sm.PH_LIFT):
+        sm._event, sm._step_count = throw_sm.PH_GRASP, 0
+        _run(sm, env, throw_sm.PHASE_DURATIONS[throw_sm.PH_GRASP])
+        assert sm._event == expected_event
+    assert sm._grasp_retries == throw_sm.MAX_GRASP_RETRIES
+
+
+def test_a_grasp_that_holds_the_block_goes_on_to_the_lift(throw_sm) -> None:
+    env = _env(1)
+    sm = _sm(throw_sm, env, throw_sm.PH_GRASP)
+    sm._pick_action = lambda env, phase, obj: torch.zeros(env.num_envs, 8)
+    env.scene["robot"].data.joint_pos[:, 7:9] = 0.016  # fingers stopped by the block
+    _run(sm, env, throw_sm.PHASE_DURATIONS[throw_sm.PH_GRASP])
+    assert sm._event == throw_sm.PH_LIFT and sm._grasp_retries == 0

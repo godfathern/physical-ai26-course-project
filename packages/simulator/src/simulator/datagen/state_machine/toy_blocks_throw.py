@@ -36,6 +36,15 @@ out, right distance, but 0.23 m to the side of the box). Stopped, the hand lets 
 The fingers open across the throw plane, which is the clean exit: the block leaves through the gripper's
 open side, not through a finger.
 
+Round 3 (Brev trace, 2026-12-20): the fingers let go ~2 steps after the command, but a stop target taken
+from the swing's schedule lay AHEAD of the lagging arm, so the arm kept moving to reach it and pushed the
+block for ~16 steps (1.1 -> 1.9 m/s, landing 0.2-0.5 m long), or caught up and hit it again. Now the stop
+target is the arm's measured joint position minus G10_THROW_BRAKE of the swing: it brakes.
+
+Missed grasps: the course pick misses the bridge about 1 time in 3-4 (the block squirts out as the fingers
+close; position and grasp angle do not explain it). When the fingers close on nothing (every env), the
+pick goes back to hovering above the block and tries again, up to MAX_GRASP_RETRIES times per block.
+
 After each throw, a block that did not land in the box marks that env as failed; when every env has failed,
 the episode ends early, so failed attempts cost less collection time.
 
@@ -44,8 +53,10 @@ release speed, the predicted and the actual landing distance. Environment variab
 editing code:
 
     G10_THROW_AIM_BIAS  metres added to the aim distance (default 0.0; + if throws land short, - if long)
-    G10_THROW_LEAD_S    seconds the fingers take to let go (default 0.083 = 5 steps; larger = releases
-                        earlier = shorter throws)
+    G10_THROW_LEAD_S    seconds the fingers take to let go (default 0.033 = 2 steps, measured on Brev;
+                        larger = releases earlier = shorter throws)
+    G10_THROW_BRAKE     after the fingers let go, the arm's target is set this fraction of the swing BEHIND
+                        where the arm actually is, so it brakes away from the block (default 0.15)
     G10_THROW_SWING_S   swing duration in seconds (default 0.56; smaller = faster swing = longer throws)
     G10_THROW_TRACE     file path: append one JSON line per step of every swing and flight for env 0
                         (block position, velocity, acceleration, predicted landing, gripper state), to
@@ -77,7 +88,11 @@ FOLLOW_J246 = (0.45, -0.90, 2.70)
 THROW_J7 = math.pi / 4.0  # wrist roll during the swing (the rest pose's value)
 
 SWING_S = float(os.environ.get("G10_THROW_SWING_S", "0.56"))
-RELEASE_LEAD_S = float(os.environ.get("G10_THROW_LEAD_S", str(5.0 / 60.0)))
+RELEASE_LEAD_S = float(os.environ.get("G10_THROW_LEAD_S", str(2.0 / 60.0)))
+BRAKE_FRAC = float(os.environ.get("G10_THROW_BRAKE", "0.15"))
+MAX_GRASP_RETRIES = 2
+EMPTY_GRIPPER_M = 0.005  # each finger closer than this to 0 = closed on nothing
+RETRY_HOVER_STEP = 150  # a retry re-enters the hover phase here (100 of its 250 steps left)
 AIM_BIAS = float(os.environ.get("G10_THROW_AIM_BIAS", "0.0"))
 TRACE_PATH = os.environ.get("G10_THROW_TRACE", "")
 LAND_Z_ABOVE_BOX = 0.05  # predicted landing height: 5 cm above the box bottom (inside its 11 cm walls)
@@ -119,6 +134,8 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         self._prev_block_vel: torch.Tensor | None = None  # (num_envs, 3), for the held block's acceleration
         self._release_s: torch.Tensor | None = None  # (num_envs,) swing progress at release (inf = not yet)
         self._stop_pose: torch.Tensor | None = None  # (num_envs, 7) where the arm stops after the release
+        self._stopped: torch.Tensor | None = None  # (num_envs,) bool, the arm is braking / stopped
+        self._grasp_retries: int = 0  # retries used for the current block
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -139,7 +156,10 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
             self._trace_pose(env, obj_name, phase)
 
         if phase <= PH_LIFT:
-            return self._pick_action(env, phase, obj_name)
+            action = self._pick_action(env, phase, obj_name)
+            if phase == PH_GRASP and self._step_count == self._events_dt[self._event] - 1:
+                self._maybe_retry_grasp(env, obj_name)
+            return action
 
         close = base._constant_gripper(n, device, base._GRIPPER_CLOSE)
         open_ = base._constant_gripper(n, device, base._GRIPPER_OPEN)
@@ -153,6 +173,7 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
                 self._prev_block_vel = None
                 self._release_s = None
                 self._stop_pose = None
+                self._stopped = None
                 self._throw_count += 1
             s = smoothstep(self._step_count / max(self._events_dt[self._event] - 1, 1)).to(device)
             windup = self._planar_pose(WINDUP_J246, n, device)
@@ -195,6 +216,7 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         new_obj_idx = self._event // PHASES_PER_OBJECT
         if new_obj_idx != self._current_object_idx:
             self._current_object_idx = new_obj_idx
+            self._grasp_retries = 0
             self._initial_ee_pos_w = None
             self._gripper_down_yaw_w = None
             self._gripper_down_yaw_offset_w = None
@@ -275,11 +297,20 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
             )
         self._released = self._released | release
         self._release_s = torch.where(newly, torch.full_like(self._release_s, s), self._release_s)
-        # Keep swinging while the fingers open (the release prediction assumed it), then stop the arm.
+        # Keep swinging while the fingers open (the release prediction assumed it), then brake: the target
+        # goes BEHIND the arm's measured position, so the lagging arm slows down instead of catching up
+        # with the block.
         lead_frac = RELEASE_LEAD_S / dt / swing_steps
-        s_env = torch.clamp(self._release_s + lead_frac, max=s)
-        target = windup + (follow - windup) * s_env.unsqueeze(-1)
-        self._stop_pose = target.clone()
+        if self._stopped is None or self._stopped.shape[0] != n:
+            self._stopped = torch.zeros(n, dtype=torch.bool, device=device)
+            self._stop_pose = torch.zeros(n, 7, device=device)
+        start_braking = (s >= self._release_s + lead_frac) & ~self._stopped
+        if bool(start_braking.any()):
+            brake = self._arm_joint_pos(env.scene["robot"]) - (follow - windup) * BRAKE_FRAC
+            self._stop_pose = torch.where(start_braking.unsqueeze(-1), brake, self._stop_pose)
+            self._stopped = self._stopped | start_braking
+        swing_target = windup + (follow - windup) * s
+        target = torch.where(self._stopped.unsqueeze(-1), self._stop_pose, swing_target)
         self._trace(
             "swing", obj_name, block.data.root_pos_w[0], vel[0], acc[0],
             d_land=float(d_land[0]), d_box=float(d_box[0]), released=bool(self._released[0]),
@@ -290,6 +321,24 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
             base._constant_gripper(n, device, base._GRIPPER_CLOSE),
         )
         return target, gripper
+
+    def _maybe_retry_grasp(self, env, obj_name: str) -> None:
+        """Last grasp step: if every env's fingers closed on nothing, hover above the block again and retry."""
+        robot = env.scene["robot"]
+        names = list(getattr(robot.data, "joint_names", []) or [])
+        fingers = [i for i, nm in enumerate(names) if "finger" in nm]
+        if not fingers or self._grasp_retries >= MAX_GRASP_RETRIES:
+            return
+        empty = (robot.data.joint_pos[:, fingers] < EMPTY_GRIPPER_M).all(dim=-1)
+        if not bool(empty.all()):
+            return
+        self._grasp_retries += 1
+        print(f"[throw] {obj_name}: grasp closed on nothing, retry {self._grasp_retries}/{MAX_GRASP_RETRIES}")
+        self._event = self._current_object_idx * PHASES_PER_OBJECT + PH_HOVER
+        self._step_count = RETRY_HOVER_STEP - 1  # advance() adds 1
+        self._initial_ee_pos_w = None  # hover straight above the block's new position
+        self._gripper_down_yaw_w = None  # new grasp angle draw
+        self._gripper_down_yaw_offset_w = None
 
     def _judge_throw(self, env, obj_name: str) -> None:
         """End of the flight phase: did this block land in the box? Mark misses; end the episode if all missed."""
