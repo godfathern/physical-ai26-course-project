@@ -20,8 +20,8 @@ The swing (phases 4-6) is a straight line in joint space, from WINDUP to FOLLOW 
 joint 1 turned to face the box and joints 3, 5 at 0, so the arm moves in one vertical plane through the box.
 The poses were chosen offline with the Franka's kinematics (DH parameters, joint speed limits): commanded at
 full speed, the predicted landing point passes the box early in the swing; at 70% of that speed (the arm
-lagging its targets) it still reaches the box, later in the swing. Release point: about over the base,
-~1.5 m above the floor, block speed ~2 m/s.
+lagging its targets) it still reaches the box, later in the swing. Release point: 0.1-0.4 m in front of the
+base, ~1.4-1.5 m above the floor, block speed ~1.5-2 m/s, fingers pointing ~40 deg from the block's velocity.
 
 **When to let go is decided from physics, every step** (``throw_planning.release_decision``): take the held
 block's real position, velocity and acceleration, look ahead by the time the fingers take to open (the block is
@@ -46,7 +46,7 @@ editing code:
     G10_THROW_AIM_BIAS  metres added to the aim distance (default 0.0; + if throws land short, - if long)
     G10_THROW_LEAD_S    seconds the fingers take to let go (default 0.083 = 5 steps; larger = releases
                         earlier = shorter throws)
-    G10_THROW_SWING_S   swing duration in seconds (default 0.55; smaller = faster swing = longer throws)
+    G10_THROW_SWING_S   swing duration in seconds (default 0.56; smaller = faster swing = longer throws)
     G10_THROW_TRACE     file path: append one JSON line per step of every swing and flight for env 0
                         (block position, velocity, acceleration, predicted landing, gripper state), to
                         calibrate the numbers above from what really happened
@@ -67,11 +67,16 @@ from .toy_blocks_collection import ToyBlocksCollectionStateMachine
 
 # Planar swing, joints (panda_joint2, panda_joint4, panda_joint6), radians. Within the Franka limits
 # (j2 +-1.76, j4 -3.07..-0.07, j6 -0.02..3.75) with >= 0.1 rad margin.
-WINDUP_J246 = (-0.30, -0.25, 3.65)
-FOLLOW_J246 = (0.60, -0.55, 3.05)
+# Round 2 (2026-12-20): the first design (-0.30, -0.25, 3.65) -> (0.60, -0.55, 3.05) had the fingers pointing
+# ~78 deg away from the block's velocity at release, so the block left across the hand and hit it (Brev runs:
+# block carried by the hand, or knocked onto the robot / the floor). This one is the best the kinematics allow
+# while still reaching the box at 70% of the commanded speed (the speed the arm reached in those runs): fingers
+# ~43 deg from the velocity at release (70% speed), ~36 deg at full speed.
+WINDUP_J246 = (-0.75, -0.60, 2.30)
+FOLLOW_J246 = (0.45, -0.90, 2.70)
 THROW_J7 = math.pi / 4.0  # wrist roll during the swing (the rest pose's value)
 
-SWING_S = float(os.environ.get("G10_THROW_SWING_S", "0.55"))
+SWING_S = float(os.environ.get("G10_THROW_SWING_S", "0.56"))
 RELEASE_LEAD_S = float(os.environ.get("G10_THROW_LEAD_S", str(5.0 / 60.0)))
 AIM_BIAS = float(os.environ.get("G10_THROW_AIM_BIAS", "0.0"))
 TRACE_PATH = os.environ.get("G10_THROW_TRACE", "")
@@ -326,6 +331,11 @@ class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
         extra = {"hand": [round(float(x), 4) for x in self._ee_pos_w(robot)[0]]} if hasattr(robot.data, "body_pos_w") else {}
         if fingers:
             extra["fingers"] = [round(float(robot.data.joint_pos[0, i]), 4) for i in fingers]
+        if phase in (PH_APPROACH, PH_GRASP):
+            if self._gripper_down_yaw_offset_w is not None:
+                extra["grasp_yaw_jitter"] = round(float(self._gripper_down_yaw_offset_w[0]), 4)
+            if hasattr(block, "root_quat_w"):
+                extra["block_yaw"] = round(float(base._yaw_from_quat_wxyz(block.root_quat_w[:1])[0]), 4)
         # The wind-up's first step counts the throw after this row is written; the pick phases come before
         # it. Label both with the coming throw.
         coming = phase < PH_WINDUP or (phase == PH_WINDUP and self._step_count == 0)

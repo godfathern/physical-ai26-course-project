@@ -228,12 +228,20 @@ def _dh(a, d, alpha, theta):
     )
 
 
-def _tip(q):
+def _flange(q):
     m = torch.eye(4, dtype=torch.float64)
     for i in range(7):
         m = m @ _dh(_DH_A[i], _DH_D[i], _DH_ALPHA[i], float(q[i]))
-    m = m @ _dh(_DH_A[7], _DH_D[7], _DH_ALPHA[7], 0.0)
-    return (m @ torch.tensor([0.0, 0.0, _FINGERTIP, 1.0], dtype=torch.float64))[:3]
+    return m @ _dh(_DH_A[7], _DH_D[7], _DH_ALPHA[7], 0.0)
+
+
+def _tip(q):
+    return (_flange(q) @ torch.tensor([0.0, 0.0, _FINGERTIP, 1.0], dtype=torch.float64))[:3]
+
+
+def _finger_direction(q):
+    """Unit vector the fingers point along (panda_hand z = flange z; the hand is only yawed about it)."""
+    return _flange(q)[:3, 2]
 
 
 def _box_and_base():
@@ -275,6 +283,10 @@ def test_swing_reaches_the_box_even_if_the_arm_lags_30_percent(throw_sm, plannin
         )
         if bool(release[0]):
             released_at = s
+            # The block must leave through the fingertips, not across the hand (round 1 had ~78 deg and the
+            # block hit the hand after the release).
+            angle = math.degrees(math.acos(float(_finger_direction(q) @ v / torch.linalg.norm(v))))
+            assert angle < 50, f"fingers point {angle:.0f} deg away from the block's velocity at release"
             break
     assert released_at is not None, f"at {speed_fraction:.0%} speed the throw never reaches the box"
     assert released_at <= 0.8
