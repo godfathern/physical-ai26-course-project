@@ -83,7 +83,8 @@ test:
 		tests/test_object_position_coverage.py \
 		tests/test_rollout_comparison.py \
 		tests/test_image_augmentation_and_object_property.py \
-		tests/test_episode_buffers.py
+		tests/test_episode_buffers.py \
+		tests/test_toy_blocks_throw.py
 
 # Interactive shell with .venv active (exit to leave).
 launch-gen:

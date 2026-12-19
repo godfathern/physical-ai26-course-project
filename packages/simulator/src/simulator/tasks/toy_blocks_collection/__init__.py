@@ -50,6 +50,18 @@ gym.register(
     },
 )
 
+# G10 extra (branch swing-toy): the robot THROWS each block into a box moved ~1 m away.
+# scripts/datagen/generate.py maps this id to the throw state machine
+# (datagen/state_machine/toy_blocks_throw.py). See toy_blocks_throw_env_cfg.py.
+gym.register(
+    id="HCIS-ToyBlocksThrow-SingleArm-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.toy_blocks_throw_env_cfg:ToyBlocksThrowEnvCfg",
+    },
+)
+
 # G10 addition (2026-12-13): held-out Layout C, ONLY to check that the course state machine can
 # solve it (generate.py strips "-LayoutCCheck" and uses the course state machine). Never training data.
 gym.register(

@@ -1,0 +1,342 @@
+"""Throw task (branch swing-toy): release physics, swing design and the state machine's throw phases.
+
+No simulator: the release helpers are pure torch; the state machine is imported with IsaacLab and LeIsaac
+stubbed and driven through its throw phases (wind-up, swing, flight) by a fake env. The pick phases (0-3)
+are the course state machine's and need the real IK, so they are not run here.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import math
+import re
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+ROOT = Path(__file__).resolve().parents[1]
+SIM_SRC = ROOT / "packages" / "simulator" / "src"
+SM_DIR = SIM_SRC / "simulator" / "datagen" / "state_machine"
+TOY_DIR = SIM_SRC / "simulator" / "tasks" / "toy_blocks_collection"
+
+
+def _module(name: str, **attrs) -> types.ModuleType:
+    mod = types.ModuleType(name)
+    mod.__dict__.update(attrs)
+    return mod
+
+
+def _quat_inv(q):
+    return q * torch.tensor([1.0, -1.0, -1.0, -1.0], dtype=q.dtype)
+
+
+def _quat_apply(q, v):
+    w, u = q[..., :1], q[..., 1:]
+    t = 2.0 * torch.linalg.cross(u, v)
+    return v + w * t + torch.linalg.cross(u, t)
+
+
+def _unused(*_a, **_k):
+    raise AssertionError("not used by the throw phases")
+
+
+@pytest.fixture()
+def planning():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("throw_planning_under_test", SM_DIR / "throw_planning.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture()
+def throw_sm(monkeypatch):
+    stubs = {
+        "isaaclab": _module("isaaclab"),
+        "isaaclab.utils": _module("isaaclab.utils"),
+        "isaaclab.utils.math": _module(
+            "isaaclab.utils.math",
+            quat_apply=_quat_apply,
+            quat_inv=_quat_inv,
+            axis_angle_from_quat=_unused,
+            matrix_from_quat=_unused,
+            quat_from_euler_xyz=_unused,
+            quat_mul=_unused,
+        ),
+        "leisaac": _module("leisaac"),
+        "leisaac.datagen": _module("leisaac.datagen"),
+        "leisaac.datagen.state_machine": _module("leisaac.datagen.state_machine"),
+        "leisaac.datagen.state_machine.base": _module("leisaac.datagen.state_machine.base", StateMachineBase=object),
+    }
+    for name, mod in stubs.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    for name in list(sys.modules):
+        if name.startswith("simulator.datagen"):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.syspath_prepend(str(SIM_SRC))
+    return importlib.import_module("simulator.datagen.state_machine.toy_blocks_throw")
+
+
+# --------------------------------------------------------------------------------------------------
+# Fake env
+# --------------------------------------------------------------------------------------------------
+
+ROBOT_POS = (3.3, 0.35, 0.28)
+ROBOT_QUAT = (0.7071068, 0.0, 0.0, 0.7071068)  # yaw +90 deg: the robot faces world +y
+REST = (0.0, -math.pi / 4, 0.0, -3 * math.pi / 4, 0.0, math.pi / 2, math.pi / 4, 0.04, 0.04)
+LIMITS = ((-2.9, 2.9), (-1.76, 1.76), (-2.9, 2.9), (-3.07, -0.07), (-2.9, 2.9), (-0.02, 3.75), (-2.9, 2.9),
+          (0.0, 0.04), (0.0, 0.04))
+
+
+class _Scene(dict):
+    pass
+
+
+def _env(n: int, box_xy=(3.3, 1.32)):
+    rows = lambda v: torch.tensor([list(v)] * n, dtype=torch.float32)  # noqa: E731
+    robot = types.SimpleNamespace(
+        data=types.SimpleNamespace(
+            joint_pos=rows(REST),
+            root_pos_w=rows(ROBOT_POS),
+            root_quat_w=rows(ROBOT_QUAT),
+            soft_joint_pos_limits=torch.tensor([list(LIMITS)] * n, dtype=torch.float32),
+        )
+    )
+    scene = _Scene(robot=robot)
+    for name in ("green_block", "blue_block", "red_block"):
+        scene[name] = types.SimpleNamespace(
+            data=types.SimpleNamespace(root_pos_w=rows((3.3, 0.35, 1.55)), root_lin_vel_w=torch.zeros(n, 3))
+        )
+    scene["storage_box"] = types.SimpleNamespace(data=types.SimpleNamespace(root_pos_w=rows((*box_xy, 0.36348))))
+    scene.env_origins = torch.zeros(n, 3)
+    return types.SimpleNamespace(num_envs=n, device="cpu", step_dt=1.0 / 60.0, scene=scene)
+
+
+def _sm(mod, env, event: int):
+    sm = mod.ToyBlocksThrowStateMachine()
+    sm._arm_joint_ids = list(range(7))
+    sm._rest_joint_pos = torch.tensor([list(REST)] * env.num_envs)
+    sm._event = event
+    sm._step_count = 0
+    return sm
+
+
+def _run(sm, env, steps: int):
+    out = []
+    for _ in range(steps):
+        out.append(sm.get_action(env))
+        sm.advance()
+    return out
+
+
+# --------------------------------------------------------------------------------------------------
+# Release physics
+# --------------------------------------------------------------------------------------------------
+
+
+def test_horizontal_throw_lands_where_the_textbook_says(planning) -> None:
+    h, vx = 0.8, 2.0
+    land, t, valid = planning.ballistic_landing_xy(
+        torch.tensor([[0.0, 0.0, h]]), torch.tensor([[vx, 0.0, 0.0]]), 0.0
+    )
+    t_expected = math.sqrt(2 * h / planning.GRAVITY)
+    assert bool(valid[0])
+    assert float(t[0]) == pytest.approx(t_expected, rel=1e-5)
+    assert float(land[0, 0]) == pytest.approx(vx * t_expected, rel=1e-5)
+
+
+def test_no_landing_when_the_arc_never_reaches_the_target_height(planning) -> None:
+    _, _, valid = planning.ballistic_landing_xy(torch.tensor([[0.0, 0.0, 0.1]]), torch.tensor([[1.0, 0.0, 0.5]]), 0.5)
+    assert not bool(valid[0])
+    release, d_land, _ = planning.release_decision(
+        torch.tensor([[0.0, 0.0, 0.1]]), torch.tensor([[1.0, 0.0, 0.5]]),
+        torch.zeros(1, 2), torch.tensor([[1.0, 0.0]]), 0.5,
+    )
+    assert not bool(release[0]) and math.isnan(float(d_land[0]))
+
+
+def test_release_happens_once_the_predicted_landing_reaches_the_box(planning) -> None:
+    pos = torch.tensor([[0.0, 0.0, 1.0]] * 3)
+    vel = torch.tensor([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])  # lands at 0.45, 0.90, 1.35 m
+    release, d_land, d_box = planning.release_decision(pos, vel, torch.zeros(3, 2), torch.tensor([[0.9, 0.0]] * 3), 0.0)
+    assert release.tolist() == [False, True, True]
+    assert d_box.tolist() == pytest.approx([0.9] * 3)
+    # aim_bias pushes the aim point deeper: now only the fastest throw qualifies.
+    release, _, _ = planning.release_decision(
+        pos, vel, torch.zeros(3, 2), torch.tensor([[0.9, 0.0]] * 3), 0.0, aim_bias=0.1
+    )
+    assert release.tolist() == [False, False, True]
+
+
+def test_lead_time_predicts_from_the_state_after_the_gripper_delay(planning) -> None:
+    pos, vel = torch.tensor([[0.0, 0.0, 1.0]]), torch.tensor([[2.0, 0.0, 1.0]])
+    p2, v2 = planning.advance_ballistic(pos, vel, 0.1)
+    assert p2[0].tolist() == pytest.approx([0.2, 0.0, 1.0 + 0.1 - 0.5 * planning.GRAVITY * 0.01], abs=1e-6)
+    assert v2[0].tolist() == pytest.approx([2.0, 0.0, 1.0 - planning.GRAVITY * 0.1], abs=1e-6)
+    # Same free flight, so the landing point does not move when predicted from a later point of the arc.
+    a, _, _ = planning.ballistic_landing_xy(pos, vel, 0.0)
+    b, _, _ = planning.ballistic_landing_xy(p2, v2, 0.0)
+    assert a[0].tolist() == pytest.approx(b[0].tolist(), abs=1e-5)
+
+
+def test_progress_is_measured_along_the_base_to_box_direction(planning) -> None:
+    d_land, d_box = planning.throw_progress(
+        torch.tensor([[1.0, 1.0]]), torch.tensor([[1.0, 0.0]]), torch.tensor([[1.0, 2.0]])
+    )
+    assert float(d_land[0]) == pytest.approx(1.0) and float(d_box[0]) == pytest.approx(2.0)
+    assert float(planning.aim_yaw(torch.tensor([[1.0, 1.0, 0.0]]))[0]) == pytest.approx(math.pi / 4)
+
+
+# --------------------------------------------------------------------------------------------------
+# Swing design: the constants must give a throw the real arm can make (Franka DH kinematics)
+# --------------------------------------------------------------------------------------------------
+
+_DH_A = (0.0, 0.0, 0.0, 0.0825, -0.0825, 0.0, 0.088, 0.0)
+_DH_D = (0.333, 0.0, 0.316, 0.0, 0.384, 0.0, 0.0, 0.107)
+_DH_ALPHA = (0.0, -math.pi / 2, math.pi / 2, math.pi / 2, -math.pi / 2, math.pi / 2, math.pi / 2, 0.0)
+_VEL_LIMIT = (2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61)
+_FINGERTIP = 0.1034  # panda_hand -> between the fingertips, where the block is held
+
+
+def _dh(a, d, alpha, theta):
+    ca, sa, ct, st = math.cos(alpha), math.sin(alpha), math.cos(theta), math.sin(theta)
+    return torch.tensor(
+        [[ct, -st, 0, a], [st * ca, ct * ca, -sa, -d * sa], [st * sa, ct * sa, ca, d * ca], [0, 0, 0, 1]],
+        dtype=torch.float64,
+    )
+
+
+def _tip(q):
+    m = torch.eye(4, dtype=torch.float64)
+    for i in range(7):
+        m = m @ _dh(_DH_A[i], _DH_D[i], _DH_ALPHA[i], float(q[i]))
+    m = m @ _dh(_DH_A[7], _DH_D[7], _DH_ALPHA[7], 0.0)
+    return (m @ torch.tensor([0.0, 0.0, _FINGERTIP, 1.0], dtype=torch.float64))[:3]
+
+
+def _box_and_base():
+    cfg = (TOY_DIR / "toy_blocks_throw_env_cfg.py").read_text()
+    box = next(
+        ast.literal_eval(node.value)
+        for node in ast.walk(ast.parse(cfg))
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "THROW_BOX_POS"
+    )
+    base_cfg = (TOY_DIR / "toy_blocks_collection_env_cfg.py").read_text()
+    base = ast.literal_eval(re.search(r"self\.scene\.robot\.init_state\.pos = (\([^)]*\))", base_cfg).group(1))
+    return box, base
+
+
+@pytest.mark.parametrize("speed_fraction", [1.0, 0.7])
+def test_swing_reaches_the_box_even_if_the_arm_lags_30_percent(throw_sm, planning, speed_fraction) -> None:
+    box, base = _box_and_base()
+    # Robot frame: x points at the box (joint 1 aims the arm there), z up from the robot base.
+    d_box = math.hypot(box[0] - base[0], box[1] - base[1])
+    z_target = box[2] + throw_sm.LAND_Z_ABOVE_BOX - base[2]
+    w = throw_sm.WINDUP_J246
+    f = throw_sm.FOLLOW_J246
+    q_w = torch.tensor([0.0, w[0], 0.0, w[1], 0.0, w[2], throw_sm.THROW_J7], dtype=torch.float64)
+    q_f = torch.tensor([0.0, f[0], 0.0, f[1], 0.0, f[2], throw_sm.THROW_J7], dtype=torch.float64)
+    qd = (q_f - q_w) / throw_sm.SWING_S
+    assert all(abs(float(v)) <= lim for v, lim in zip(qd, _VEL_LIMIT)), "commanded swing exceeds joint speed limits"
+
+    released_at = None
+    for i in range(41):
+        s = i / 40
+        q = q_w + (q_f - q_w) * s
+        p = _tip(q)
+        jac = torch.stack([(_tip(q + e * 1e-6) - p) / 1e-6 for e in torch.eye(7, dtype=torch.float64)], dim=1)
+        v = jac @ (qd * speed_fraction)
+        assert float(p[2]) > 0.3, f"hand dips to {float(p[2]):.2f} m above the base during the swing"
+        assert abs(float(p[1])) < 1e-6, "swing leaves the vertical plane through the box"
+        release, _, _ = planning.release_decision(
+            p[None].float(), v[None].float(), torch.zeros(1, 2), torch.tensor([[d_box, 0.0]]), z_target
+        )
+        if bool(release[0]):
+            released_at = s
+            break
+    assert released_at is not None, f"at {speed_fraction:.0%} speed the throw never reaches the box"
+    assert released_at <= 0.8
+
+
+def test_swing_poses_keep_a_margin_from_the_joint_limits(throw_sm) -> None:
+    lim = {0: LIMITS[1], 1: LIMITS[3], 2: LIMITS[5]}  # j2, j4, j6
+    for pose in (throw_sm.WINDUP_J246, throw_sm.FOLLOW_J246):
+        for i, value in enumerate(pose):
+            assert lim[i][0] + 0.1 <= value <= lim[i][1] - 0.1
+
+
+# --------------------------------------------------------------------------------------------------
+# State machine throw phases
+# --------------------------------------------------------------------------------------------------
+
+
+def test_windup_moves_smoothly_to_the_windup_pose_aimed_at_the_box(throw_sm) -> None:
+    env = _env(1, box_xy=(3.1, 1.32))  # box 0.2 m to the robot's right of straight ahead
+    sm = _sm(throw_sm, env, throw_sm.PH_WINDUP)
+    actions = _run(sm, env, throw_sm.PHASE_DURATIONS[throw_sm.PH_WINDUP])
+    aim = math.atan2(0.2, 0.97)
+    assert actions[0][0, :7].tolist() == pytest.approx(list(REST[:7]), abs=1e-6)  # starts where the arm is
+    w = throw_sm.WINDUP_J246
+    assert actions[-1][0, :7].tolist() == pytest.approx([aim, w[0], 0.0, w[1], 0.0, w[2], math.pi / 4], abs=1e-4)
+    assert all(float(a[0, 7]) == -1.0 for a in actions)  # gripper closed throughout
+    assert sm._event == throw_sm.PH_SETTLE and sm._step_count == 0
+
+
+def test_gripper_opens_when_the_block_would_land_in_the_box_else_at_the_end(throw_sm) -> None:
+    env = _env(2)
+    sm = _sm(throw_sm, env, throw_sm.PH_WINDUP)
+    _run(sm, env, throw_sm.PHASE_DURATIONS[throw_sm.PH_WINDUP] + throw_sm.PHASE_DURATIONS[throw_sm.PH_SETTLE])
+    assert sm._event == throw_sm.PH_SWING
+
+    block = env.scene["green_block"].data
+    swing = []
+    for step in range(throw_sm.PHASE_DURATIONS[throw_sm.PH_SWING]):
+        # env 0: block flies towards the box (lands ~1.1 m out) from swing step 10 on; env 1 never does.
+        block.root_lin_vel_w = torch.tensor([[0.0, 2.0, 0.3] if step >= 10 else [0.0, 0.0, 0.0], [0.0, 0.2, 0.0]])
+        swing.append(sm.get_action(env))
+        sm.advance()
+    grip0 = [float(a[0, 7]) for a in swing]
+    grip1 = [float(a[1, 7]) for a in swing]
+    assert grip0[:10] == [-1.0] * 10 and grip0[10:] == [1.0] * (len(swing) - 10)  # opens at step 10, stays open
+    assert grip1[:-1] == [-1.0] * (len(swing) - 1) and grip1[-1] == 1.0  # fallback on the last swing step
+    assert "predicted" in sm._release_note and "swing step 10/" in sm._release_note
+    # The swing target runs from the wind-up pose to the follow-through pose.
+    w, f = throw_sm.WINDUP_J246, throw_sm.FOLLOW_J246
+    assert float(swing[0][0, 1]) == pytest.approx(w[0], abs=1e-6)
+    assert float(swing[-1][0, 1]) == pytest.approx(f[0], abs=1e-6)
+
+
+def test_a_miss_marks_the_env_and_all_misses_end_the_episode(throw_sm, capsys) -> None:
+    env = _env(2)
+    sm = _sm(throw_sm, env, throw_sm.PH_FLIGHT)
+    sm._failed = torch.zeros(2, dtype=torch.bool)
+    block = env.scene["green_block"].data
+    block.root_pos_w = torch.tensor([[3.3, 1.33, 0.40], [3.3, 1.70, 0.36]])  # env 0 in the box, env 1 past it
+    sm._judge_throw(env, "green_block")
+    assert sm._failed.tolist() == [False, True] and not sm.is_episode_done
+    assert "in box 1/2" in capsys.readouterr().out
+
+    block.root_pos_w = torch.tensor([[3.3, 0.90, 0.40], [3.3, 1.33, 0.40]])  # env 0 now short
+    sm._judge_throw(env, "green_block")
+    assert sm._failed.tolist() == [True, True] and sm.is_episode_done
+
+
+def test_timeline_has_nine_phases_per_block_and_three_blocks(throw_sm) -> None:
+    sm = throw_sm.ToyBlocksThrowStateMachine()
+    steps, objects = 0, []
+    while not sm.is_episode_done:
+        objects.append(sm._current_object_idx)
+        sm.advance()
+        steps += 1
+    per_block = sum(throw_sm.PHASE_DURATIONS)
+    assert steps == 3 * per_block
+    assert objects[0] == 0 and objects[per_block] == 1 and objects[2 * per_block] == 2
+    assert throw_sm.ToyBlocksThrowStateMachine.MAX_STEPS >= steps
+    # A 60 s episode at 60 Hz (the task's episode length) fits the whole timeline.
+    assert steps <= 60 * 60

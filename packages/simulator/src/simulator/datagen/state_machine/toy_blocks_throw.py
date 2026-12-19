@@ -1,0 +1,289 @@
+"""G10 extra (branch swing-toy): scripted Franka that THROWS each toy block into the storage box.
+
+Task: ``HCIS-ToyBlocksThrow-SingleArm-v0`` (box moved ~0.97 m from the robot base, see
+``tasks/toy_blocks_collection/toy_blocks_throw_env_cfg.py``).
+
+Per block (9 phases, 60 Hz steps):
+
+    0 hover      250  IK, gripper down, above the block          (course pick, unchanged)
+    1 approach   100  IK, down to the grasp height               (course pick, unchanged)
+    2 grasp       30  close the gripper                          (course pick, unchanged)
+    3 lift       100  IK, lift 0.4 m                             (course pick, unchanged)
+    4 wind-up    150  joint space, smooth move to the wind-up pose: arm raised over the base, pointed at the box
+    5 settle      20  hold the wind-up pose (let the arm and the block stop swaying)
+    6 swing       45  joint space, overhand swing towards the box; the gripper opens at the release moment
+    7 flight      90  hold the follow-through pose, gripper open, watch the block land; judge it
+    8 return     120  joint space, smooth move back to the rest pose
+
+The swing (phases 4-6) is a straight line in joint space, from WINDUP to FOLLOW for joints 2, 4 and 6, with
+joint 1 turned to face the box and joints 3, 5 at 0, so the arm moves in one vertical plane through the box.
+The poses were chosen offline with the Franka's kinematics (DH parameters, joint speed limits): commanded at
+full speed, the predicted landing point passes the box early in the swing; at 70% of that speed (the arm
+lagging its targets) it still reaches the box, later in the swing. Release point: about over the base,
+~1.5 m above the floor, block speed ~2 m/s.
+
+**When to let go is decided from physics, every step** (``throw_planning.release_decision``): take the held
+block's real position and velocity, predict its ballistic landing point, and open the gripper as soon as that
+point reaches the box. So the release adapts to however fast the arm really moved. If it never reaches the
+box, the gripper opens at the end of the swing anyway (that throw will fall short; the log says "fallback").
+
+After each throw, a block that did not land in the box marks that env as failed; when every env has failed,
+the episode ends early, so failed attempts cost less collection time.
+
+Tuning on Brev, without recording (see docs/throw_task.md): each throw prints one ``[throw]`` line with the
+release speed, the predicted and the actual landing distance. Three environment variables adjust it without
+editing code:
+
+    G10_THROW_AIM_BIAS  metres added to the aim distance (default 0.0; + if throws land short, - if long)
+    G10_THROW_LEAD_S    seconds of look-ahead for the gripper's opening delay (default 0.033 = 2 steps)
+    G10_THROW_SWING_S   swing duration in seconds (default 0.55; smaller = faster swing = longer throws)
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import torch
+from isaaclab.utils.math import quat_apply, quat_inv
+
+from . import toy_blocks_collection as base
+from .throw_planning import aim_yaw, release_decision, smoothstep, throw_progress
+from .toy_blocks_collection import ToyBlocksCollectionStateMachine
+
+# Planar swing, joints (panda_joint2, panda_joint4, panda_joint6), radians. Within the Franka limits
+# (j2 +-1.76, j4 -3.07..-0.07, j6 -0.02..3.75) with >= 0.1 rad margin.
+WINDUP_J246 = (-0.30, -0.25, 3.65)
+FOLLOW_J246 = (0.60, -0.55, 3.05)
+THROW_J7 = math.pi / 4.0  # wrist roll during the swing (the rest pose's value)
+
+SWING_S = float(os.environ.get("G10_THROW_SWING_S", "0.55"))
+RELEASE_LEAD_S = float(os.environ.get("G10_THROW_LEAD_S", str(2.0 / 60.0)))
+AIM_BIAS = float(os.environ.get("G10_THROW_AIM_BIAS", "0.0"))
+LAND_Z_ABOVE_BOX = 0.05  # predicted landing height: 5 cm above the box bottom (inside its 11 cm walls)
+MIN_SWING_STEPS_BEFORE_RELEASE = 3
+
+(
+    PH_HOVER,
+    PH_APPROACH,
+    PH_GRASP,
+    PH_LIFT,
+    PH_WINDUP,
+    PH_SETTLE,
+    PH_SWING,
+    PH_FLIGHT,
+    PH_RETURN,
+) = range(9)
+PHASE_DURATIONS = (250, 100, 30, 100, 150, 20, 45, 90, 120)
+PHASES_PER_OBJECT = len(PHASE_DURATIONS)
+
+
+class ToyBlocksThrowStateMachine(ToyBlocksCollectionStateMachine):
+    """Pick each block like the course state machine, then throw it into the box (see module docstring)."""
+
+    MAX_STEPS: int = len(base._OBJECT_NAMES) * sum(PHASE_DURATIONS) + 100
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._events_dt = list(PHASE_DURATIONS) * len(base._OBJECT_NAMES)
+        self._clear_throw_state()
+
+    def _clear_throw_state(self) -> None:
+        self._q_phase_start: torch.Tensor | None = None  # (num_envs, 7) arm joints when a joint move began
+        self._aim_j1: torch.Tensor | None = None  # (num_envs,)
+        self._released: torch.Tensor | None = None  # (num_envs,) bool, gripper opened in this throw
+        self._failed: torch.Tensor | None = None  # (num_envs,) bool, a block missed the box this episode
+        self._release_note: str = ""
+
+    # ------------------------------------------------------------------
+    # StateMachineBase interface
+    # ------------------------------------------------------------------
+
+    def get_action(self, env) -> torch.Tensor:
+        robot = env.scene["robot"]
+        n, device = env.num_envs, env.device
+        obj_name = base._OBJECT_NAMES[self._current_object_idx]
+        phase = self._event % PHASES_PER_OBJECT
+
+        if self._step_count == 0 and self._event == 0:
+            self._initial_ee_pos_w = self._ee_pos_w(robot).clone()
+        if self._failed is None or self._failed.shape[0] != n:
+            self._failed = torch.zeros(n, dtype=torch.bool, device=device)
+
+        if phase <= PH_LIFT:
+            return self._pick_action(env, phase, obj_name)
+
+        close = base._constant_gripper(n, device, base._GRIPPER_CLOSE)
+        open_ = base._constant_gripper(n, device, base._GRIPPER_OPEN)
+
+        if phase == PH_WINDUP:
+            if self._step_count == 0:
+                self._q_phase_start = self._arm_joint_pos(robot).clone()
+                self._aim_j1 = self._aim_joint1(env)
+                self._released = torch.zeros(n, dtype=torch.bool, device=device)
+                self._release_note = ""
+            s = smoothstep(self._step_count / max(self._events_dt[self._event] - 1, 1)).to(device)
+            windup = self._planar_pose(WINDUP_J246, n, device)
+            target = self._q_phase_start + (windup - self._q_phase_start) * s
+            gripper = close
+        elif phase == PH_SETTLE:
+            target = self._planar_pose(WINDUP_J246, n, device)
+            gripper = close
+        elif phase == PH_SWING:
+            target, gripper = self._swing_step(env, obj_name, n, device)
+        elif phase == PH_FLIGHT:
+            target = self._planar_pose(FOLLOW_J246, n, device)
+            gripper = open_
+            if self._step_count == self._events_dt[self._event] - 1:
+                self._judge_throw(env, obj_name)
+        else:  # PH_RETURN
+            if self._step_count == 0:
+                self._q_phase_start = self._arm_joint_pos(robot).clone()
+            s = smoothstep(self._step_count / max(self._events_dt[self._event] - 1, 1)).to(device)
+            rest = self._rest_joint_pos[:, self._arm_joint_ids]
+            target = self._q_phase_start + (rest - self._q_phase_start) * s
+            gripper = open_
+
+        target = self._clamp_arm_joint_pos(robot, target)
+        return torch.cat([target, gripper], dim=-1)
+
+    def advance(self) -> None:
+        if self._episode_done:
+            return
+        self._step_count += 1
+        if self._step_count < self._events_dt[self._event]:
+            return
+        self._event += 1
+        self._step_count = 0
+        if self._event >= len(self._events_dt):
+            self._episode_done = True
+            return
+        new_obj_idx = self._event // PHASES_PER_OBJECT
+        if new_obj_idx != self._current_object_idx:
+            self._current_object_idx = new_obj_idx
+            self._initial_ee_pos_w = None
+            self._gripper_down_yaw_w = None
+            self._gripper_down_yaw_offset_w = None
+
+    def reset(self) -> None:
+        super().reset()
+        self._clear_throw_state()
+
+    # ------------------------------------------------------------------
+    # Phases
+    # ------------------------------------------------------------------
+
+    def _pick_action(self, env, phase: int, obj_name: str) -> torch.Tensor:
+        """Phases 0-3: the course state machine's pick (same targets, same per-object grasp tuning)."""
+        robot = env.scene["robot"]
+        n, device = env.num_envs, env.device
+        obj_pos_w = env.scene[obj_name].data.root_pos_w.clone()
+        obj_quat_w = env.scene[obj_name].data.root_quat_w.clone()
+        target_quat_w = self._gripper_down_quat_w(
+            obj_quat_w, n, device, obj_quat_w.dtype, yaw_offset=base._GRASP_YAW_OFFSET_PER_OBJECT.get(obj_name, 0.0)
+        )
+        grasp_anchor_w = base._retreat_xy_toward(
+            obj_pos_w, robot.data.root_pos_w.clone(), base._GRASP_RETREAT_PER_OBJECT.get(obj_name, 0.0)
+        )
+        dx, dy = base._GRASP_XY_OFFSET_PER_OBJECT.get(obj_name, (0.0, 0.0))
+        grasp_anchor_w[:, 0] += dx
+        grasp_anchor_w[:, 1] += dy
+
+        if phase == PH_HOVER:
+            target_pos_w, gripper = self._phase_move_above_object(obj_pos_w, n, device)
+        elif phase == PH_APPROACH:
+            target_pos_w, gripper = self._phase_approach_object(grasp_anchor_w, n, device)
+        elif phase == PH_GRASP:
+            target_pos_w, gripper = self._phase_grasp(
+                grasp_anchor_w, n, device, z_offset=base._GRASP_Z_AT_CLOSE_PER_OBJECT.get(obj_name, 0.0)
+            )
+        else:
+            target_pos_w, gripper = self._phase_lift(obj_pos_w, n, device)
+        return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper)
+
+    def _swing_step(self, env, obj_name: str, n: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+        dt = float(getattr(env, "step_dt", 1.0 / 60.0))
+        swing_steps = min(max(int(round(SWING_S / dt)), 1), self._events_dt[self._event] - 5)
+        s = min(self._step_count / swing_steps, 1.0)
+        windup = self._planar_pose(WINDUP_J246, n, device)
+        follow = self._planar_pose(FOLLOW_J246, n, device)
+        target = windup + (follow - windup) * s
+
+        block = env.scene[obj_name]
+        box_pos = env.scene[base._STORAGE_BOX_NAME].data.root_pos_w
+        release, d_land, d_box = release_decision(
+            block.data.root_pos_w,
+            block.data.root_lin_vel_w,
+            env.scene["robot"].data.root_pos_w[:, :2],
+            box_pos[:, :2],
+            box_pos[:, 2] + LAND_Z_ABOVE_BOX,
+            lead_s=RELEASE_LEAD_S,
+            aim_bias=AIM_BIAS,
+        )
+        last_step = self._step_count >= self._events_dt[self._event] - 1
+        if self._step_count < MIN_SWING_STEPS_BEFORE_RELEASE:
+            release = torch.zeros_like(release)
+        if last_step:
+            release = torch.ones_like(release)  # fallback: never carry the block into the follow-through
+
+        newly = release & ~self._released
+        if bool(newly[0].item()):
+            speed = float(torch.linalg.norm(block.data.root_lin_vel_w[0]).item())
+            how = "fallback (prediction never reached the box)" if last_step else "predicted"
+            self._release_note = (
+                f"released at swing step {self._step_count}/{swing_steps} ({how}), speed {speed:.2f} m/s, "
+                f"predicted landing {float(d_land[0]):.3f} m vs box {float(d_box[0]):.3f} m"
+            )
+        self._released = self._released | release
+        gripper = torch.where(
+            self._released.unsqueeze(-1),
+            base._constant_gripper(n, device, base._GRIPPER_OPEN),
+            base._constant_gripper(n, device, base._GRIPPER_CLOSE),
+        )
+        return target, gripper
+
+    def _judge_throw(self, env, obj_name: str) -> None:
+        """End of the flight phase: did this block land in the box? Mark misses; end the episode if all missed."""
+        origins = env.scene.env_origins
+        box = env.scene[base._STORAGE_BOX_NAME].data.root_pos_w - origins
+        p = env.scene[obj_name].data.root_pos_w - origins
+        inside = (
+            (p[:, 0] > box[:, 0] + base._SUCCESS_X_RANGE[0])
+            & (p[:, 0] < box[:, 0] + base._SUCCESS_X_RANGE[1])
+            & (p[:, 1] > box[:, 1] + base._SUCCESS_Y_RANGE[0])
+            & (p[:, 1] < box[:, 1] + base._SUCCESS_Y_RANGE[1])
+            & (p[:, 2] > box[:, 2] + base._SUCCESS_Z_RANGE[0])
+            & (p[:, 2] < box[:, 2] + base._SUCCESS_Z_RANGE[1])
+        )
+        self._failed = self._failed | ~inside
+        base_xy = env.scene["robot"].data.root_pos_w[:, :2] - origins[:, :2]
+        d_actual, d_box = throw_progress(p[:, :2], base_xy, box[:, :2])
+        print(
+            f"[throw] {obj_name}: in box {int(inside.sum())}/{env.num_envs} envs | env 0: {self._release_note}; "
+            f"landed {float(d_actual[0]):.3f} m (box {float(d_box[0]):.3f} m, "
+            f"{'IN' if bool(inside[0]) else 'MISS'})"
+        )
+        if bool(self._failed.all()):
+            print("[throw] every env has missed a block: ending this episode early.")
+            self._episode_done = True
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _planar_pose(self, j246: tuple[float, float, float], n: int, device) -> torch.Tensor:
+        """Full 7-joint arm target: joint 1 aimed at the box, joints 2/4/6 from ``j246``, 3 and 5 at 0."""
+        aim = self._aim_j1 if self._aim_j1 is not None else torch.zeros(n, device=device)
+        q = torch.zeros(n, 7, device=device)
+        q[:, 0] = aim
+        q[:, 1] = j246[0]
+        q[:, 3] = j246[1]
+        q[:, 5] = j246[2]
+        q[:, 6] = THROW_J7
+        return q
+
+    def _aim_joint1(self, env) -> torch.Tensor:
+        robot = env.scene["robot"]
+        box_w = env.scene[base._STORAGE_BOX_NAME].data.root_pos_w
+        box_root = quat_apply(quat_inv(robot.data.root_quat_w), box_w - robot.data.root_pos_w)
+        return aim_yaw(box_root)
