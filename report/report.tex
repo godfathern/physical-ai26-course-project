@@ -48,7 +48,8 @@
 \large Physical AI (TAICA), Fall 2026 --- Course Project Report (Entry Level)}
 % NEED: full English names + student IDs of all members (Niccole to confirm the list).
 \author{Group 10\\[2pt]
-\small Ming-Han Wang (315553053), \todo{other members: name (student ID)}}
+\small Yan-Cheng Tsai (314505014), Phan Tung Bui (115550809), Nguyen Thu Hang (114550202), Nicole Stadler (115550822),\\
+\small David Medina (315540022), Alexis Hong (315551806), Ming-Han Wang (315553053), \todo{Fei: English name (314551147?)}}
 \date{December 2026}
 
 \begin{document}
@@ -802,14 +803,14 @@ most direct next step.
 \toprule
 Member & Tasks and responsibilities & Contribution \\
 \midrule
-\todo{Ethan}        & \todo{} & \todo{}\,\% \\
-\todo{Phan Tung Bui (Pan)} & \todo{} & \todo{}\,\% \\
-\todo{Niccole}      & \todo{} & \todo{}\,\% \\
-\todo{Hatguy}       & \todo{} & \todo{}\,\% \\
-\todo{David Medina} & \todo{} & \todo{}\,\% \\
-\todo{Alexis}       & \todo{} & \todo{}\,\% \\
+Yan-Cheng Tsai (314505014) & Policy training: ACT recipe search (chunk size, learning rate, augmentation, rollout-time settings), multi-seed runs and checkpoint weight averaging. Data: built the wide, extended-region and weighted (WideFull) demonstration collectors and the datasets \code{toy\_mw\_v1}--\code{toy\_mw\_v5} (up to 1,067 episodes); uploaded datasets and checkpoints to Hugging Face. Evaluation: built the evaluation suite beyond the official test (default layout, dev-wide, development lighting, strict 4\,s, held-out Layout~C and lighting, failure labelling) and the model-selection rules. Leaderboard submissions (public board 100\%); wrote Sections 3 and 4. & \todo{}\,\% \\
+Phan Tung Bui (115550809) & Brev: set up our Isaac Sim instance (\code{hcis-isaacsim5-1-0-4d3291}, from the HCIS-Isaacsim5.1.0 launchable) and reported related bugs. DevWide bug fix: the DevWide eval layouts and the held-out light band weren't tied to the rollout episode id, so the same episode could get a different layout or lighting from run to run. Reproducibility check: fresh clone and install on Brev, then ran Ethan's pipeline there: \code{make test} passes (136 tests) and the official eval succeeded 3/3 with his checkpoint. Throw extra feature (branch \code{swing-toy}): new task with the box $\sim$1\,m away; wrote a scripted overhand thrower and tuned it over 5 rounds on Brev until 8/10 episodes landed all 3 blocks in the box; recorded 56 successful demos (155,900 frames), uploaded as \code{godfarthern/G10\_toy\_blocks\_throw\_v1}; an ACT policy (same settings as our main model) is training on it. & \todo{}\,\% \\
+Nicole Stadler (115550822) & Team formation and administrative work; NVIDIA Brev account setup and group access; drafted the poster outline, wrote the left column, final poster layout/merging and submission & \todo{}\,\% \\
+Nguyen Thu Hang (114550202) & Data verification and Section~4.1: coverage specifications and \code{store.py} verify/compare on all training sets (three official axes + wide area); code review (found an outdated test); checks of the 501 failure labels and the M200k checkpoint; first setup of the course Brev launchable (driver fix) & \todo{}\,\% \\
+David Medina (315540022) & \todo{} & \todo{}\,\% \\
+Alexis Hong (315551806) & \todo{} & \todo{}\,\% \\
 \todo{Fei}          & \todo{} & \todo{}\,\% \\
-Ming-Han Wang       & Report structure and integration; Sections 1, 2, 5--7 & \todo{}\,\% \\
+Ming-Han Wang (315553053) & Written report & \todo{}\,\% \\
 \midrule
 Total & & 100\,\% \\
 \bottomrule
