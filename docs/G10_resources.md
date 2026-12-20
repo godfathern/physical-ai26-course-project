@@ -13,9 +13,11 @@ Uploaded with `tools/upload_hf.py`; each dataset also carries the `v3.0` tag LeR
 
 | toy_wide_all | https://huggingface.co/datasets/ethan0912/G10_toy_wide_all | `31e1231b4405` | 43 / 104,275 | `HCIS-ToyBlocksCollection-SingleArm-Wide-v0` (each block uniform over x 3.22-3.53, y 0.69-0.97), our wide state machine (`toy_blocks_collection_wide.py`); pilot 6 + overnight run 37 |
 | toy_mw_v1 | https://huggingface.co/datasets/ethan0912/G10_toy_mw_v1 | `3525917b1e10` | 157 / 380,725 | toy_merged_v2 (0-113) + toy_wide_all (114-156) |
+| toy_blocks_throw_v1 (demo extra, branch `swing-toy`) | https://huggingface.co/datasets/godfarthern/G10_toy_blocks_throw_v1 | `5e69482d9943` | 56 / 155,900 | `HCIS-ToyBlocksThrow-SingleArm-v0` (box 0.97 m in front of the robot, kinematic), scripted thrower `toy_blocks_throw.py` at repo commit `2947ab7`; 56 of 65 attempts succeeded. Front camera does not see the hand during the wind-up and swing |
 
-Verified 2026-12-12 (first three) and 2026-12-15 (last two): all are public and
-`LeRobotDatasetMetadata("ethan0912/<name>")` loads them from the Hub with the episode/frame counts above
+Verified 2026-12-12 (first three), 2026-12-15 (toy_wide_all, toy_mw_v1) and 2026-12-20 (toy_blocks_throw_v1,
+under godfarthern/): all are public and
+`LeRobotDatasetMetadata("<owner>/<name>")` loads them from the Hub with the episode/frame counts above
 and both cameras (wrist, front). Load a dataset with `LeRobotDataset("ethan0912/G10_toy_merged_v2")`.
 
 ## Checkpoints (Hugging Face, public)
