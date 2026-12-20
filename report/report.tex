@@ -41,6 +41,8 @@
 \newcommand{\figplaceholder}[1]{%
   \fbox{\parbox[c][3.2cm][c]{0.9\linewidth}{\centering\textcolor{red}{Figure placeholder:}\\ #1}}}
 \newcommand{\code}[1]{\texttt{#1}}
+% Cells that Ethan fills on 12/22 (private-leaderboard model). Shown in orange.
+\newcommand{\pending}[1]{\textcolor{orange}{\textbf{[pending 12/22:} #1\textbf{]}}}
 
 \title{\textbf{Robot Learning from Evaluation Feedback:\\Toy Blocks Collection}\\[2pt]
 \large Physical AI (TAICA), Fall 2026 --- Course Project Report (Entry Level)}
@@ -54,6 +56,7 @@
 
 % =============================================================================
 \section{Task Description}
+\label{sec:task}
 % =============================================================================
 % OWNER: Harry
 \subsection{Task}
@@ -82,17 +85,19 @@ At every reset the environment shifts the block positions by a few centimetres, 
 intensity and colour temperature of the scene light, and words the task text either by object
 name (``pick up the bridge, the cylinder and the triangle \ldots'') or by colour (``pick up the
 green object, the blue object and the red object \ldots''). Object rotations and colours never
-change.
+change. The official evaluation file mixes the two wordings 50/50, but the public and private
+leaderboards use name-based instructions only (TA announcement, 12/16).
 
 \paragraph{Why it is hard.}
 The task is long-horizon: three consecutive pick-and-place sub-tasks within one episode, so
 the policy must infer from images alone which block to handle next, and a single failed grasp
-usually cannot be recovered in time. The private leaderboard evaluates unseen scenarios,
+usually cannot be recovered in time (Section~\ref{sec:failures}). The private leaderboard evaluates unseen scenarios,
 so generalization beyond the demonstrated block positions matters as much as the official
 evaluation score.
 % NEED (Ethan, optional): one sentence on the private-test statement in the TA docs.
 
 \subsection{Related Work}
+\label{sec:related}
 % Spec Sec. 6.3 fixes the section order, so related work is kept inside Section 1.
 % Keep this subsection to ~0.5 page.
 
@@ -126,6 +131,7 @@ resulting coverage reports to decide what to collect next.
 
 % =============================================================================
 \section{Data Collection}
+\label{sec:collection}
 % =============================================================================
 % OWNER: Harry (facts from Ethan's notes/01_coverage_gap.md, docs/G10_resources.md, git log)
 
@@ -147,7 +153,9 @@ Only successful attempts are saved. We used two collection methods:
         off-target. (ii) Hover and lift heights are drawn per episode from
         $\mathcal{U}(0.27,0.33)$\,m and $\mathcal{U}(0.37,0.43)$\,m instead of fixed 0.30 and 0.40\,m.
         The recorded actions are exactly what the controller executed, so every action chunk is a
-        smooth trajectory.
+        smooth trajectory. Later collections used two extensions of this collector, WideExt and
+        WideFull, over a larger region ($x\in[3.20,3.55]$, $y\in[0.69,1.00]$\,m) with weighted
+        sampling (Section~\ref{sec:procedure}).
 \end{itemize}
 Keyboard teleoperation was not used.
 % NEED (anyone who tried teleop): if any teleop episodes exist, report them here.
@@ -156,12 +164,13 @@ Keyboard teleoperation was not used.
 Besides the course default configuration, we registered two variants:
 \code{-EvalAligned-v0}, whose block positions, jitter, light ranges and reference-form weights
 are copied from the official evaluation file, and \code{-Wide-v0}, which samples each block
-uniformly over a much wider region ($x\in[3.22,3.53]$, $y\in[0.69,0.97]$\,m) with wider lighting.
+uniformly over a much wider region ($x\in[3.22,3.53]$, $y\in[0.69,0.97]$\,m) with wider lighting
+(intensity 2,000--9,000, 2,500--7,500\,K).
 The evaluation files in \code{eval/} were never modified.
 
 \begin{table}[h]
 \centering\small
-\caption{Datasets collected for Toy Blocks Collection (all public on Hugging Face; commit hashes in Section~\ref{sec:resources}).}
+\caption{Datasets collected for Toy Blocks Collection (all public on Hugging Face; commit hashes in Section~\ref{sec:resources}). Datasets added after 12/16 are listed in Table~\ref{tab:datasets-later} (Section~\ref{sec:procedure}).}
 \label{tab:datasets}
 \begin{tabular}{@{}llrrl@{}}
 \toprule
@@ -176,7 +185,6 @@ Dataset & Environment & Episodes & Frames & Method \\
 \bottomrule
 \end{tabular}
 \end{table}
-% The selected final checkpoint and its training dataset still need confirmation.
 
 \paragraph{Collection sequence.}
 We began with \code{toy\_v1} using the course default setup. After comparing its start
@@ -191,8 +199,10 @@ The merged datasets reuse the recorded episodes; they are not additional demonst
 The \code{toy\_merged\_v2} dataset contains 114 course state-machine episodes (100\%).
 The wider \code{toy\_mw\_v2} dataset contains the same 114 course episodes (38.1\%) and
 185 episodes from our wide collector (61.9\%); neither contains keyboard demonstrations.
-The checkpoint that scored 18/20 on the official test was trained on
-\code{toy\_merged\_v2}; the newer candidates were trained on \code{toy\_mw\_v2}.
+Our report model (M\_lock) was trained on \code{toy\_mw\_v2}, and the model that scored 50/50 on
+the public leaderboard was trained on \code{toy\_mw\_v3}; Section~\ref{sec:procedure} lists the
+datasets added after \code{toy\_mw\_v2}. \pending{proportion per method for the training set of the
+final private-leaderboard model.}
 
 \subsection{Why the Default Collection Was Changed}
 
@@ -258,51 +268,495 @@ over the same episode (Figure~\ref{fig:viz-curves}).
 
 % =============================================================================
 \section{Policy Training}
+\label{sec:training}
 % =============================================================================
-% OWNER: Ethan (draft by 12/17; numbers final after 12/18).
-% Starting point: docs/report_s3_policy_training.md (written for Diffusion as primary model --
-% must be updated: the final model is ACT, 200K steps, n_action_steps = 100).
-%
-% NEED (spec 6.3, item 3):
-%  3.1 Model Architecture -- architecture + key configs (chunk_size, n_action_steps, backbone,
-%      KL weight, latent dim, ...); optional: any modification + motivation.
-%  3.2 Training Procedure -- overall procedure; key hyper-parameters (steps, batch 8, lr,
-%      optimizer, seeds, augmentation); why ACT over Diffusion; how the final checkpoint was
-%      chosen (the rule fixed before looking at results).
+% OWNER: Ethan (Yan-Cheng Tsai). Source: G10_handover_1220/report_s3s4_1220 (12/20).
+% Only the cells marked \pending{...} change on 12/22 (private-leaderboard model).
+Every number in Sections~\ref{sec:training} and~\ref{sec:results} was read back from a rollout log,
+a checkpoint's \code{train\_config.json} or a training log.
 
 \subsection{Model Architecture}
-\todo{Ethan}
+\label{sec:arch}
+We use ACT~\cite{act} from LeRobot~\cite{lerobot}, unmodified. Our effort went into the training data
+and the training configuration, so differences between our runs can be traced to those.
+ACT is a conditional VAE. During training, a small transformer encoder compresses the ground-truth
+action chunk and the current joint state into a 32-D latent ``style'' variable. The decoder then
+predicts the whole chunk from the two camera images, the joint state and that latent. At test time
+the latent is set to zero, so the policy outputs one deterministic chunk.
+
+\begin{table}[H]
+\centering\small
+\caption{ACT configuration of our models.}
+\label{tab:act-config}
+\begin{tabularx}{0.9\linewidth}{@{}l X@{}}
+\toprule
+Component & Setting \\
+\midrule
+Camera inputs & \code{observation.images.wrist}, \code{observation.images.front}, both $480\times640\times3$ \\
+Proprioception & \code{observation.state}, 9-D (7 arm joints + 2 finger joints) \\
+Action space & 8-D (7 arm joint targets + gripper) \\
+Vision backbone & ResNet-18, ImageNet-pretrained, shared by both cameras \\
+Transformer & \code{dim\_model} 512, 8 heads, feed-forward 3,200, dropout 0.1, 4 encoder layers, 1 decoder layer \\
+CVAE & latent 32-D, KL weight 10 \\
+Chunk size & 50 actions (0.83\,s at 60\,Hz); our first models used 100 \\
+Actions executed per inference (\code{n\_action\_steps}) & 50, equal to the chunk size \\
+Temporal ensembling & off (tested, see Section~\ref{sec:rollout-settings}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Why ACT.} We also trained Diffusion Policy~\cite{diffusionpolicy} in the first iteration.
+After the TA's 2026-12-14 control hotfix (joint damping 10), our two Diffusion checkpoints succeeded in
+0 of their first 3 episodes combined, so we stopped evaluating them. All results in
+Section~\ref{sec:results} are ACT.
+
+\paragraph{Why chunk 50.} With chunk 100 the robot runs 1.67\,s open loop before it looks at the
+cameras again. We trained the same data with chunk 100 (candidate~A) and chunk 50 (candidate~B).
+A stopped at 0/14 on the official test; B reached 15/20 (Table~\ref{tab:compare}). All later models
+use chunk 50.
 
 \subsection{Training Procedure}
-\todo{Ethan}
+\label{sec:procedure}
+
+\paragraph{Training data.}
+\label{sec:training-data}
+Section~\ref{sec:collection} describes \code{toy\_v1} to \code{toy\_mw\_v2}. After 12/16 we added
+three larger training sets (Table~\ref{tab:datasets-later}). Every dataset contains only successful
+scripted demonstrations; no keyboard teleoperation was used.
+
+\begin{table}[H]
+\centering\small
+\caption{Training sets added after \code{toy\_mw\_v2}.}
+\label{tab:datasets-later}
+\begin{tabularx}{\linewidth}{@{}lrr X@{}}
+\toprule
+Dataset & Episodes & Frames & Added to the previous set \\
+\midrule
+\code{toy\_mw\_v2} & 299 & 725{,}075 & (Section~\ref{sec:collection}) \\
+\code{toy\_mw\_v3} & 413 & 1{,}001{,}525 & 22 wide episodes, 34 episodes at the far edge of the official range, 58 episodes over an extended region (WideExt) \\
+\code{toy\_mw\_v4} & 516 & 1{,}251{,}300 & 103 WideFull episodes (70\% uniform, 30\% near development-set failures) \\
+\code{toy\_mw\_v5} & 1{,}067 & 2{,}587{,}475 & 551 WideFull episodes (55\% uniform, 20\% near development-set failures, 25\% default layout) \pending{HF link} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\noindent\textbf{Extended region (WideExt, WideFull).} Both collectors reuse our wide state machine
+(Section~\ref{sec:collection}). They enlarge the block region to $x\in[3.20,3.55]$,
+$y\in[0.69,1.00]$\,m and keep the two safety rules of the wide task: blocks at least 8.5\,cm apart,
+and at least 24\,cm from the box centre.
+\textbf{Weighted sampling (WideFull).} Each episode is drawn from one of three rules:
+\emph{uniform} (all three blocks uniform over the extended region);
+\emph{focus} (one block within $\pm$3\,cm of a start position where an earlier model failed on our
+development set, dev-wide seed 8000; the other two uniform); and
+\emph{default layout} (all three blocks within $\pm$5\,cm of the course default positions). We added
+the last share for \code{toy\_mw\_v5} because nearly every default-layout failure of our models left
+0 blocks in the box (Section~\ref{sec:failures}). We never used the official evaluation start states
+(seed 42) to choose collection positions.
+\textbf{Layout~C.} \code{toy\_mw\_v2} and \code{toy\_mw\_v3} exclude a $\pm$4\,cm box around each
+block's Layout~C position, so Layout~C stays unseen for the report model. \code{toy\_mw\_v4} and
+\code{toy\_mw\_v5} drop this exclusion; Layout~C is therefore not a held-out test for models trained
+on them.
+
+\paragraph{Hyperparameters and training runs.}
+All runs train from scratch. The only pretrained part is the ImageNet ResNet-18 backbone, LeRobot's
+default for ACT. The learning rate is constant, so continuing a run from a saved checkpoint with the
+same settings is the same as training longer. Table~\ref{tab:hparams} lists the settings of the
+three model groups.
+
+\begin{table}[H]
+\centering\small
+\caption{Training settings of the three model groups.}
+\label{tab:hparams}
+\begin{tabularx}{\linewidth}{@{}l X X X@{}}
+\toprule
+Parameter & Report model (M\_lock) & Public-leaderboard model & Private-leaderboard candidates \\
+\midrule
+Run & \code{act\_toy\_mw2\_B\_s2000\_c160} & \code{act\_toy\_mw3\_s1000}, average of 200K/220K/240K & \code{act\_toy\_mw5\_s\{1000,\ldots,4000\}} \\
+Dataset & \code{toy\_mw\_v2} (299) & \code{toy\_mw\_v3} (413) & \code{toy\_mw\_v5} (1,067) \\
+Steps & 160K (80K, then continued) & 240K & 240K \\
+Seed & 2000 & 1000 & 1000, 2000, 3000, 4000 \\
+\midrule
+\multicolumn{4}{@{}l}{Shared by all three groups:} \\
+\multicolumn{4}{@{}p{\linewidth}@{}}{batch size 32; learning rate $2\times10^{-5}$ for both transformer and backbone; AdamW,
+weight decay $10^{-4}$, gradient clip 10; brightness and contrast augmentation, each $\times[0.8,1.2]$, at most 2 per
+sample; checkpoint every 20K steps.} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\noindent\textbf{Batch 32 and learning rate $2\times10^{-5}$.} Our first models used batch 8 and
+$1\times10^{-5}$. \code{toy\_mw\_v2} is 2.6$\times$ larger than \code{toy\_merged\_v2}, so we raised
+the batch to 32 and doubled the learning rate. In LeRobot's ACT the learning rate must be set with
+\code{--policy.optimizer\_lr} and \code{--policy.optimizer\_lr\_backbone}; \code{--optimizer.lr} is
+overridden by the policy preset.
+\textbf{Photometric augmentation only.} The front camera is fixed, so a block's pixel position tells
+the policy where the block is. Shifting or cropping the image without changing the joint targets would
+teach a wrong pixel-to-position mapping. We covered block positions with data and kept augmentation to
+brightness and contrast. A colour-temperature sweep (2,000--9,000\,K, blocks at the layout centres)
+gave 10/10 for M\_lock, including two settings outside the training range, so we did not add hue
+augmentation.
+\textbf{Checkpoint averaging.} For the public-leaderboard model we averaged the weights of the last
+three checkpoints (200K, 220K, 240K) with equal weight. On the official start states the single
+checkpoints scored 49/50 (200K), 28/30 (220K, stopped after 2 failures) and 34/36 (240K, stopped after
+2 failures); the average scored 50/50 (Table~\ref{tab:compare}). All private-leaderboard candidates
+use the same averaging, fixed before any of them was evaluated.
+\textbf{Seeds.} Seed variation is large: two runs with the same data and settings scored 18/20 and
+11/20 on the official test (M200k, seeds 1000 and 2000). We therefore compare configurations only
+with differences larger than this, or with several seeds.
+
+\paragraph{Model selection.}
+\label{sec:selection}
+We wrote each rule down before seeing the results it decides on.
+\emph{Report model (fixed 12/18).} Among the \code{toy\_mw\_v2} runs we required $\geq$16/20 on the
+official test, then ranked by the lower of the default-layout and dev-wide success rates.
+\code{act\_toy\_mw2\_B\_s2000\_c160} ranked first (15/20 default, 24/40 dev-wide). All held-out tests
+in Section~\ref{sec:results} use this model; we call it M\_lock.
+\emph{Private-leaderboard model (decided 12/21--22).} A candidate replaces M\_lock only if it passes
+four stages in order:
+\begin{enumerate}
+  \item Default layout (seed 42), 20 episodes: at least 15/20, M\_lock's score.
+  \item New dev-wide start states (seed 9700), 30 episodes, run for M\_lock as well: the best
+        candidate must beat M\_lock by at least 3.
+  \item Only that candidate continues. Official start states with a new seed (43): at least 17/20.
+        Dev-wide seed 9500, 40 episodes: at least 34/40 (M\_lock 30/40).
+  \item Lighting and strict 4-second checks with new start states (seed 43, 20 episodes each): at
+        most 1 fewer success than M\_lock on each.
+\end{enumerate}
+If no candidate passes by 12/22 12:00, we submit M\_lock. The held-out tests (Layout~C, held-out
+lighting) take no part in this choice.
+
+\paragraph{Rollout-time settings.}
+\label{sec:rollout-settings}
+\code{n\_action\_steps} and ACT's temporal ensembling are stored in the checkpoint's
+\code{config.json}, and the leaderboard reads them from there. They do not change the weights, so we
+tested them on trained checkpoints (Table~\ref{tab:rollout-settings}). We had fixed in advance that a
+setting is adopted only with at least +4/20 over the baseline. None reached it, and on the official
+start states both settings stopped early. All submitted models execute the full chunk.
+
+\begin{table}[H]
+\centering\small
+\caption{Rollout-time settings.}
+\label{tab:rollout-settings}
+\begin{tabularx}{\linewidth}{@{}X l r@{}}
+\toprule
+Test & Setting & Result \\
+\midrule
+\multirow{4}{=}{WA200k, 20 dev-wide episodes (seed 9100)} & execute 100 actions (baseline) & 5/20 \\
+ & execute 75 actions & 8/20 \\
+ & execute 50 actions & 8/20 \\
+ & temporal ensembling (coefficient 0.01) & 8/20 \\
+\midrule
+\multirow{2}{=}{Public-model candidate (\code{toy\_mw\_v3}, seed 1000, 160K), official start states, stop after 2 failures}
+ & temporal ensembling (coefficient 0.01) & 14/16, stopped \\
+ & execute 25 actions & 0/2, stopped \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Compute.}
+Training ran on two shared servers: $3\times$ NVIDIA RTX A6000 (2.4--2.5 steps/s) and NVIDIA RTX
+A5000 cards (about 2.2--2.3 steps/s). Each run used one GPU and at most 16\,GB of system memory; a
+240K-step run takes 27--30 hours. Evaluation runs only on the A6000 server, because Isaac Sim 5.1 does
+not run on the other machine (its driver and system library are too old). One 60-second episode takes
+about 8--9 minutes of wall time with three evaluations sharing a GPU.
 
 % =============================================================================
 \section{Experimental Results}
+\label{sec:results}
 % =============================================================================
-% OWNER: Ethan (4.2) + Hatguy (4.1 data verification / coverage / failure analysis).
-% All numbers: environment AFTER the TA 12/14 hotfix only. Older numbers are void.
+% OWNERS: Hatguy (4.1, from G10_S4.1_DataQuality_1220_v2) and Ethan (rest, from report_s3s4_1220).
+All rollouts were run after the TA's 2026-12-14 control hotfix; earlier results are void and not
+reported. Rollout logs: \url{https://huggingface.co/datasets/ethan0912/G10_rollout_logs}.
+
+\subsection*{Evaluation Protocol}
+\textbf{Success} is the official check (\code{toys\_in\_box} in
+\code{eval/toy\_blocks\_collection\_eval.py}, Section~\ref{sec:task}) within the 60-second episode.
+\textbf{Trials.} One episode per simulator process. We use 20 episodes to compare models, 30--40 for
+the development set and 50 for the held-out tests of the report model. Every model in a comparison
+sees the same start states, because the start states depend only on the seed.
+\textbf{Settings.} Besides the official evaluation, we built diagnostic variants in \code{diag/}
+(Table~\ref{tab:eval-settings}). They change only the randomization; the scene, robot and success
+check are the official ones, and the files in \code{eval/} were never modified. The course
+documentation states that the private test uses different block positions, which is why we report
+the development and held-out settings alongside the official score.
+
+\begin{table}[H]
+\centering\small
+\caption{Evaluation settings.}
+\label{tab:eval-settings}
+\begin{tabularx}{\linewidth}{@{}l X X X@{}}
+\toprule
+Setting & Block start positions & Lighting & Used for \\
+\midrule
+Official & official ranges (seed 42 = public leaderboard) & official & public leaderboard, selection \\
+Default layout & course default collection ranges & official & selection \\
+Dev-wide & each block uniform over $x\in[3.22,3.53]$, $y\in[0.69,0.97]$\,m, Layout~C excluded & intensity 2,000--9,000, 2,500--7,500\,K & selection (seeds 7000, 8000, 9500, 9700) \\
+Dev lighting & official ranges & intensity 1,000--1,450 or 9,550--11,000 & selection (stage 4) \\
+Strict 4\,s & official ranges & official & all blocks inside, gripper released and away, held for 4\,s \\
+Held-out Layout~C & a fixed layout never in \code{toy\_mw\_v2}, $\pm$3\,cm & official & report only, run once \\
+Held-out lighting & official ranges & intensity 1,500--1,900 or 9,100--9,500 (outside all collected data) & report only, run once \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 \subsection{Data Quality Analysis}
-% NEED (Hatguy), spec 6.3 item 4 -- every bullet is graded:
-%  - selected axes + spec values + rationale (graded area spec AND wide-area spec
-%    x 3.22-3.53, y 0.69-0.97)
-%  - verify results per dataset: which requirements are met / violated
-%  - coverage figures (stores/<name>/figures/) -> materials/figures/cov_*.png
-%  - rollout success inside vs outside coverage (store.py compare), e.g. before (toy_v1)
-%    vs after (toy_aligned_v1) pair: each good on its own layout, 0/20 on the other
-%  - is the data sufficient + what changed in the next collection round
-%  - the "coverage gap -> failure" figure (also used on the poster)
-\todo{Hatguy}
+\label{sec:dq}
+% Hatguy (Nguyen Thu Hang), v2 2026-12-20. Evidence: G10_S4.1_DataQuality_1220_v2.zip (evidence/).
 
-\subsection{Quantitative and Qualitative Results}
-% NEED (Ethan):
-%  - training loss curves (wandb) -> materials/figures/loss_*.png, with analysis
-%  - success rate over N rollout trials, N and success criterion stated
-%  - rollout screenshots (success + failure)
-%  - main result table (official eval, default scene, strict 4 s check, unseen lighting,
-%    unseen layout, unseen layout + lighting) and the failure breakdown
-%    (no_contact / touched_none_inside / partial_inside)
-\todo{Ethan}
+\paragraph{Axes and specifications.}
+We verified every training set with the course pipeline (\code{scripts/store.py}): each dataset is
+ingested into an RDF store, checked with SHACL against our specification files, and rollout logs are
+compared with the resulting coverage. We checked the three axes of Section~\ref{sec:related} over the official
+evaluation ranges, because the public test draws its scenes from them:
+\begin{itemize}
+  \item VB-POSE (object position): each block's $6\times6$~cm official start area is split into
+        $3\times3$ cells, and every cell needs at least 2 episodes (27 cells in total);
+  \item V-AUG (lighting): intensity 2,500--8,000 and colour temperature 3,000--6,500~K, split into
+        $3\times3$ bins, each needing at least 2 episodes;
+  \item S-PROP (colour reference): each block must be named by its name and by its colour in at
+        least 10 episodes each.
+\end{itemize}
+The private test uses other block positions, so we added a second VB-POSE specification over the
+wide region $x\in[3.22,3.53]$, $y\in[0.69,0.97]$~m, with a $5\times5$ grid per block (75 cells)
+and at least one episode per cell.
+
+\begin{table}[H]
+\centering\small
+\caption{Verification of our training sets with \code{store.py verify}. Official ranges: position
+cells with $\ge$2 episodes (of 27), lighting bins with $\ge$2 episodes (of 9), and whether every name
+and colour phrase is used in $\ge$10 episodes. Wide: position cells with $\ge$1 episode (of 75).
+Layout~C: episodes in which at least one block starts inside its $\pm$3~cm Layout~C area.}
+\label{tab:verify}
+\begin{tabular}{@{}lrrrcrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{Official ranges} & & \\
+\cmidrule(lr){3-5}
+Dataset & Episodes & Position & Lighting & Colour ref. & Wide position & Layout~C \\
+\midrule
+\code{toy\_v1}                 &  54 &  3/27 & 1/9 & no  & 13/75 &  0 \\
+\code{toy\_aligned\_v1}        &  60 & 27/27 & 9/9 & yes & 10/75 &  0 \\
+\code{toy\_merged\_v2}         & 114 & 27/27 & 9/9 & yes & 22/75 &  0 \\
+\code{toy\_wide\_all}          &  43 &  0/27 & 6/9 & yes & 57/75 &  0 \\
+\code{toy\_mw\_v1}             & 157 & 27/27 & 9/9 & yes & 60/75 &  0 \\
+\code{toy\_mw\_v2} (M\_lock)   & 299 & 27/27 & 9/9 & yes & 72/75 &  0 \\
+\code{toy\_mw\_v3} (public)    & 413 & 27/27 & 9/9 & yes & 72/75 &  0 \\
+\code{toy\_mw\_v4}             & 516 & 27/27 & 9/9 & yes & 75/75 & 12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Verification results.}
+The default collection (\code{toy\_v1}) fails all three official specifications
+(Table~\ref{tab:verify}): it covers 3/27 position cells and 1/9 lighting bins, and each colour phrase
+appears in only one episode. \code{toy\_aligned\_v1} meets all three, and so does every merged set
+that contains it. The official specifications do not look beyond the graded area:
+\code{toy\_merged\_v2} meets all of them but covers only 22/75 wide cells. The wide demonstrations
+raise this to 60/75 (\code{toy\_mw\_v1}) and 72/75 (\code{toy\_mw\_v2}, the training set of M\_lock;
+also 72/75 with two episodes per cell). The three cells still empty in \code{toy\_mw\_v2} and
+\code{toy\_mw\_v3} are the ones that overlap the held-out Layout~C areas, which the wide collectors
+excluded on purpose: no episode from \code{toy\_v1} to \code{toy\_mw\_v3} starts a block within
+$\pm$4~cm of its Layout~C point. \code{toy\_mw\_v4} was collected without this exclusion (12 of its
+516 episodes start one block inside its $\pm$3~cm Layout~C area, none all three) and covers all 75
+cells. Layout~C is therefore an unseen test only for models trained on \code{toy\_mw\_v3} or earlier,
+and we report it only for M200k and M\_lock.
+
+% OPTIONAL figure (drop it first if the report goes over 15 pages).
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\linewidth]{s4_cov_wide_heatmap.png}
+\caption{Wide-area coverage per block ($5\times5$ cells, number of training episodes that start the
+block in each cell). Orange: the three cells left empty in \code{toy\_mw\_v2}, each overlapping a
+held-out Layout~C area.}
+\label{fig:cov-wide}
+\end{figure}
+
+\paragraph{Coverage vs.\ rollout success.}
+\code{store.py compare} counts a rollout episode as inside coverage when all three blocks start in
+cells that meet the specification. On the default layout, the policy trained on \code{toy\_v1}
+succeeded in 15 of its 17 covered episodes and 0 of its 3 uncovered ones; on the official layout
+none of its 20 episodes was covered, and none succeeded. The policy trained on
+\code{toy\_aligned\_v1} shows the reverse: 12/20 on the official layout, where every episode was
+covered, and 0/20 on the default layout, where none was. Under the wide specification, all 50
+Layout~C episodes of M200k started outside the coverage of its training set
+(\code{toy\_merged\_v2}), and none succeeded. Coverage is necessary but not sufficient:
+\code{toy\_mw\_v2} covers almost the whole wide region, yet M\_lock succeeds in 24/40 dev-wide
+episodes, and 22/50 Layout~C episodes, although no training episode starts a block near its Layout~C
+point (Table~\ref{tab:mlock}).
+Two limits apply. The counts are per block, so a covered cell does not mean that the three-block
+combination was demonstrated. Lighting and wording also change between our test settings, so these
+comparisons do not isolate position as the only cause. Lighting coverage was met from
+\code{toy\_aligned\_v1} on. The wide demonstrations were also collected under a wider light range
+(intensity 2,000--9,000, 2,500--7,500~K), and success under held-out lighting stayed near 90\% for
+both models (Table~\ref{tab:mlock}).
+
+\paragraph{Is the data sufficient?}
+\code{toy\_aligned\_v1} alone meets the official specifications. Because the private test uses
+other positions, the later rounds targeted the wide region (\code{toy\_mw\_v1}, \code{toy\_mw\_v2});
+the 0/40 dev-wide and 0/50 Layout~C results of M200k confirm that the official ranges alone are not
+enough. Once the wide region was almost fully covered, the following rounds (\code{toy\_mw\_v3} to
+\code{toy\_mw\_v5}, Section~\ref{sec:procedure}) added the edges of the region, demonstrations where our policies
+failed, and demonstrations in the default layout, instead of following coverage counts.
+
+\paragraph{Consistency checks.}
+We recomputed all 501 failure labels released with the rollout logs (after the TA's 12/14 fix), and
+all matched. Each merged set contains exactly the episodes of its sources (\code{toy\_merged\_v2} =
+\code{toy\_v1} + \code{toy\_aligned\_v1}; \code{toy\_mw\_v1} adds the 43 \code{toy\_wide\_all}
+episodes; \code{toy\_mw\_v2} adds 142 more). The M200k weights match the SHA-256 recorded in its nine
+rollout logs. On a fresh clone the course test suite passed 135/136; the failing test was outdated,
+and after its fix (commit \code{6fe5a5a}) all 136 passed.
+
+\subsection{Training Curves}
+\label{sec:curves}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{s4_loss_curves.png}
+\caption{Training loss of M\_lock (\code{toy\_mw\_v2}, seed 2000, 160K steps) and of the run behind
+the public-leaderboard model (\code{toy\_mw\_v3}, seed 1000, 240K steps; the submitted weights
+average its 200K, 220K and 240K checkpoints). The loss is LeRobot's ACT loss (L1 action error +
+$10\times$ KL), logged every 200 steps; the log prints three decimals, which causes the small steps at
+the end. Log scale.}
+\label{fig:loss}
+\end{figure}
+All runs converge smoothly. M\_lock reaches a loss of 0.025 at 80K steps and 0.019 at 160K; the
+public-leaderboard run reaches 0.017 at 240K. Loss does not predict success: the two seeds of M200k
+end at almost the same loss (0.024 and 0.025) but score 18/20 and 11/20 on the official test. We
+therefore select models only by rollouts.
+
+\subsection{Model Comparison}
+\label{sec:comparison}
+Table~\ref{tab:compare} compares our main training runs on the same start states.
+Longer training and chunk 50 both went with better official scores. \code{toy\_mw\_v3} added
+positions at the edge of the official range; its model scored higher on dev-wide (30/40) but fell to
+6/20 on the default layout, which is why \code{toy\_mw\_v5} adds default-layout demonstrations. The
+v3 model was our registered challenger for the private leaderboard; it failed the default-layout
+condition (needed $\geq$14/20), so M\_lock stayed the report model.
+
+\begin{table}[H]
+\centering\small
+\caption{Model comparison: 20 official / 20 default-layout / 40 dev-wide (seed 8000) episodes per model.}
+\label{tab:compare}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Model & Training data, steps & Official & Default layout & Dev-wide \\
+\midrule
+M200k & \code{toy\_merged\_v2}, 200K & 18/20 & 12/20 & 0/40 \\
+Candidate A (chunk 100) & \code{toy\_mw\_v2}, 80K & 0/14 (stopped) & 15/18 (stopped) & --- \\
+Candidate B (chunk 50) & \code{toy\_mw\_v2}, 80K & 15/20 & 12/20 & 22/40 \\
+B, 160K & \code{toy\_mw\_v2}, 160K & 18/20 & 10/20 & 25/40 \\
+M\_lock (B, seed 2000, 160K) & \code{toy\_mw\_v2}, 160K & 19/20 & 15/20 & 24/40 \\
+v3, seed 1000, 160K & \code{toy\_mw\_v3}, 160K & 19/20 & 6/20 & 30/40 \\
+v3, seed 1000, avg.\ 200--240K (public model) & \code{toy\_mw\_v3}, 240K & 50/50$^{*}$ & 8/20 & --- \\
+\bottomrule
+\multicolumn{5}{@{}l}{\footnotesize $^{*}$ 50 official episodes.}
+\end{tabular}
+\end{table}
+
+\subsection{Generalization of the Report Model}
+\label{sec:generalization}
+Table~\ref{tab:mlock} compares M\_lock with the earlier final model M200k on the same start states.
+Lighting was not the main problem: both models keep about 90\% under held-out light levels, and a
+1-episode difference out of 50 is within noise. Block positions were: with the wide data, success on
+unseen positions went from 0 to 44--75\% (Layout~C, dev-wide). Official and strict-4\,s success agree
+closely (47/50 for M\_lock), so our successes are not blocks that only briefly pass the box rim.
+Table~\ref{tab:public} lists our public-leaderboard submissions.
+
+\begin{table}[H]
+\centering\small
+\caption{M\_lock vs.\ the earlier final model M200k. Same start states for both models.}
+\label{tab:mlock}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Test & Episodes & M200k & M\_lock \\
+\midrule
+Official & 20 & 18/20 & 19/20 \\
+Public leaderboard (official, seed 42) & 50 & 90\% & 94\% \\
+Strict 4\,s (inside, released, held 4\,s) & 50 & 46/50 & 47/50 \\
+Held-out lighting & 50 & 45/50 & 44/50 \\
+Default layout & 20 & 12/20 & 15/20 \\
+Dev-wide (seed 8000) & 40 & 0/40 & 24/40 \\
+Dev-wide (seed 9500) & 40 & --- & 30/40 \\
+Held-out Layout~C & 50 & 0/50 & 22/50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{Public leaderboard history (50 episodes each).}
+\label{tab:public}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Upload & Model & Public score \\
+\midrule
+12/16 & M200k & 90\% \\
+12/17 & M\_lock & 94\% \\
+12/17 & B, seed 1000, 160K & 94\% \\
+12/18 & v3, seed 1000, 160K & 98\% \\
+12/18 & model trained on official-range data only (\code{toy\_pub\_b}, 120K) & 96\% \\
+12/19 & v3, seed 1000, average 200--240K & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Private leaderboard.} \pending{selected model, its stage 1--4 results, and the submitted
+checkpoint link.} The current candidates are the four \code{toy\_mw\_v5} seeds
+(Table~\ref{tab:hparams}), which reach 240K steps on 12/21.
+
+\subsection{Failure Analysis}
+\label{sec:failures}
+We labelled every failed episode from the logged final block positions
+(\code{tools/failure\_labels.py}). ``Green only touched'' means the green block moved but did not
+reach the box, and blue and red never moved: the first grasp failed and the episode ended with
+nothing in the box (Table~\ref{tab:failures}).
+
+\begin{table}[H]
+\centering\small
+\caption{Failure types of M\_lock.}
+\label{tab:failures}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Setting & Failures & Green only touched & Other, none in box & 1--2 blocks in box \\
+\midrule
+Official (20) & 1 & 1 & 0 & 0 \\
+Strict 4\,s (50) & 3 & 3 & 0 & 0 \\
+Held-out lighting (50) & 6 & 5 & 0 & 1 \\
+Default layout (20) & 5 & 4 & 1 & 0 \\
+Dev-wide seed 8000 (40) & 16 & 7 & 2 & 7 \\
+Dev-wide seed 9500 (40) & 10 & 4 & 1 & 5 \\
+Held-out Layout~C (50) & 28 & 2 & 0 & 26 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item In the official range, under new light levels and in the default layout, almost every failure
+        is the same: the first grasp of the green block fails, blue and red are never touched, and 0
+        blocks reach the box. In the official-range runs of our \code{toy\_mw\_v3} models, these
+        failures came with the green block at the far edge of its range ($x\geq3.42$\,m).
+  \item In Layout~C the pattern is different: 22 of the 28 failures put green and blue in the box and
+        never touched red.
+  \item On dev-wide, failures are split between a failed first grasp and partial completion.
+\end{itemize}
+The scripted demonstrations never show a retry after a failed grasp. We think this is why a failed
+first grasp ends the episode, but we have not tested it directly. The default-layout share in
+\code{toy\_mw\_v5} targets the most common failure in the default layout.
+\pending{failure table of the private-leaderboard model.}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.24\linewidth}\includegraphics[width=\linewidth]{s4_rollout_success_1.png}\caption{Start (0\,s).}\end{subfigure}\hfill
+\begin{subfigure}[t]{0.24\linewidth}\includegraphics[width=\linewidth]{s4_rollout_success_2.png}\caption{Green lifted (8\,s).}\end{subfigure}\hfill
+\begin{subfigure}[t]{0.24\linewidth}\includegraphics[width=\linewidth]{s4_rollout_success_3.png}\caption{Blue carried (24\,s).}\end{subfigure}\hfill
+\begin{subfigure}[t]{0.24\linewidth}\includegraphics[width=\linewidth]{s4_rollout_success_4.png}\caption{All in box (39\,s).}\end{subfigure}\\[4pt]
+\begin{subfigure}[t]{0.24\linewidth}\includegraphics[width=\linewidth]{s4_rollout_failure_1.png}\caption{Unseen layout, start.}\end{subfigure}\hspace{0.01\linewidth}
+\begin{subfigure}[t]{0.24\linewidth}\includegraphics[width=\linewidth]{s4_rollout_failure_2.png}\caption{Grasp misses (30\,s).}\end{subfigure}\hspace{0.01\linewidth}
+\begin{subfigure}[t]{0.24\linewidth}\includegraphics[width=\linewidth]{s4_rollout_failure_3.png}\caption{Timeout, none in box (60\,s).}\end{subfigure}
+\caption{Rollouts of M200k (front camera, episode~0 of \url{https://huggingface.co/datasets/ethan0912/G10_videos}).
+Top: a success on the official scene (green $\rightarrow$ blue $\rightarrow$ red, 39\,s). Bottom: a failure on an
+unseen wide layout: the blocks are pushed but never grasped, and the episode times out with no block in the box
+(cf.\ the failure types in Section~\ref{sec:failures}).}
+\label{fig:rollout}
+\end{figure}
 
 % =============================================================================
 \section{Discussion}
@@ -311,18 +765,17 @@ Our first two datasets made the effect of the collection setting clear. The mode
 trained on default-layout demonstrations succeeded in 15/20 default trials but 0/20
 official trials; the model trained on evaluation-aligned demonstrations scored 0/20
 and 12/20, respectively. After combining the two sets, a 200K-step ACT checkpoint
-reached 18/20 on the official test. These results motivated us to check where
+(M200k) reached 18/20 on the official test. These results motivated us to check where
 demonstrations begin before collecting more data. The default and official settings
 also differ in lighting and instruction wording, so this comparison does not isolate
 block position as the only cause of the score change.
 
-The same merged-data checkpoint succeeded in 45/50 held-out lighting trials, but
-0/50 trials in our held-out Layout C. In the 50 Layout C failures, 21 ended with no
+The same merged-data checkpoint (M200k) succeeded in 45/50 held-out lighting trials, but
+0/50 trials in our held-out Layout C; the report model M\_lock scored 44/50 and 22/50 on the
+same start states (Table~\ref{tab:mlock}). In the 50 Layout C failures, 21 ended with no
 block moved more than 1\,cm, 27 had at least one block moved but none in the box,
 and two had one or two blocks inside. These outcomes show where the policy struggled,
 although final positions alone cannot tell us exactly what went wrong during a grasp.
-We collected wider demonstrations to address the missing layouts; their effect must
-be judged from the new models' rollouts, not from coverage counts alone.
 
 Our demonstrations were scripted and always handled the blocks in the same order.
 This limited the kinds of corrections the policy could learn. Results also varied
@@ -331,13 +784,13 @@ scored 18/20 and 11/20 on the official test. We therefore treat small score
 differences between individual checkpoints cautiously and keep the evaluation
 setting and number of trials alongside each result.
 
-Our next step is to evaluate the \code{toy\_mw\_v2} checkpoints on the same official
-and held-out layouts, with more than one training seed, to see whether the wider
-data helps without reducing success on the official task. If failures still occur
-while grasping or placing a block, we would inspect the rollout videos and collect
-demonstrations that show corrections from those states. We could also vary the
-scripted pickup order, since all current demonstrations use the same sequence.
-% Revisit this interpretation when the final candidate and diagnostic reruns are confirmed.
+With the wide data (\code{toy\_mw\_v2}), success on unseen layouts rose from 0/40 to 24/40
+(development layouts) and from 0/50 to 22/50 (Layout~C), while the official score did not drop
+(18/20 $\rightarrow$ 19/20). Most remaining failures start with a missed first grasp of a block in
+a far corner. After a missed grasp, the policy rarely reaches a later block. Our scripted
+demonstrations never show a retry, which we think limits recovery, but we have not tested this.
+Collecting recovery demonstrations (for example DAgger-style corrections~\cite{dagger}) is the
+most direct next step.
 
 % =============================================================================
 \section{Work Distribution}
@@ -367,7 +820,7 @@ Total & & 100\,\% \\
 \section{Resources}
 \label{sec:resources}
 % =============================================================================
-% Source of truth: docs/G10_resources.md. Update after the final model is chosen (12/18).
+% Source of truth: G10_handover_1220/links.md (12/20). Final model link from Ethan on 12/22.
 \begin{itemize}
   \item \textbf{GitHub repository:} \url{https://github.com/godfathern/physical-ai26-course-project}
   \item \textbf{Hugging Face datasets} (commit = \code{v3.0} tag):
@@ -378,10 +831,17 @@ Total & & 100\,\% \\
     \item \code{toy\_wide\_all} (\code{31e1231b4405}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_wide_all}
     \item \code{toy\_mw\_v1} (\code{3525917b1e10}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_mw_v1}
     \item \code{toy\_mw\_v2} (\code{8be590e7e709}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_mw_v2}
+    \item \code{toy\_mw\_v3} (\code{612892b839da}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_mw_v3}
+    \item \code{toy\_mw\_v4} (\code{660703a91637}): \url{https://huggingface.co/datasets/ethan0912/G10_toy_mw_v4}
+    \item \code{toy\_mw\_v5}: \pending{link and commit}
   \end{itemize}
-  \item \textbf{Current comparison checkpoint:} \code{act\_toy\_merged\_200k} (\code{f733a187bbdd}):
-        \url{https://huggingface.co/ethan0912/G10_act_toy_merged_200k}
-        \todo{Confirm final selected model and revision.}
+  \item \textbf{Checkpoints:}
+  \begin{itemize}
+    \item Private-leaderboard model: \pending{link and commit}
+    \item M\_lock, report model (\code{a5e0eae12392}): \url{https://huggingface.co/ethan0912/G10_act_toy_mw2_B_s2000_c160}
+    \item Public-leaderboard model, 50/50 (\code{c24dbc77ad64}): \url{https://huggingface.co/ethan0912/G10_act_toy_mw3_s1000_avg200_240}
+    \item M200k, earlier final model (\code{f733a187bbdd}): \url{https://huggingface.co/ethan0912/G10_act_toy_merged_200k}
+  \end{itemize}
   \item \textbf{Rollout logs and failure labels:} \url{https://huggingface.co/datasets/ethan0912/G10_rollout_logs}
   \item \textbf{Videos:} \url{https://huggingface.co/datasets/ethan0912/G10_videos}
 \end{itemize}
