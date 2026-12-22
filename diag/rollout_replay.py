@@ -938,6 +938,19 @@ def main():
     # (`self._data.root_link_pose_w[env_ids] = ...`) on an inference tensor and
     # raises "Inplace update to inference tensor outside InferenceMode".
     with torch.inference_mode():
+        # DIAG 12/22: the wide-layout reset (dev-wide tests) does not key positions by episode id; it draws them in
+        # order from the global torch RNG, twice per episode (auto-reset at episode end + our explicit reset). So
+        # episode i uses draw 2*i. Skip the draws of the earlier episodes to get exactly the same positions.
+        if any(getattr(getattr(env_cfg.events, n, None), "func", None).__class__ is not type(None)
+               and getattr(getattr(env_cfg.events, n).func, "__name__", "") == "reset_blocks_wide"
+               for n in dir(env_cfg.events) if not n.startswith("__")):
+            from simulator.tasks.toy_blocks_collection.toy_blocks_collection_wide_env_cfg import sample_wide_layout
+
+            ids = _REPLAY_IDS or [0]
+            assert ids == list(range(ids[0], ids[0] + len(ids))), "wide layout replay needs consecutive ids"
+            for _ in range(2 * ids[0]):
+                sample_wide_layout(1, env.device)
+            print(f"[rollout] DIAG skipped {2 * ids[0]} wide-layout draws", flush=True)
         obs_dict, _ = reset_rollout_round(env, _replay_id(0))
         rollout_log = open_rollout_log(env_cfg, task_id, env)
     print("[rollout] env.reset() returned", flush=True)
@@ -1046,6 +1059,7 @@ def main():
         # Initial positions, lighting, and instructions of this round's episodes, right after reset.
         with torch.inference_mode():
             round_factors = start_factors(env.scene, env_cfg, range(batch))
+        print(f"[rollout] DIAG start ep{_replay_id(episodes_done)} {round_factors[0]}", flush=True)
         language_instruction = instructions()
         if args_cli.ablate_images == "frozen":
             _IMAGE_ABLATION_CACHE.clear()
